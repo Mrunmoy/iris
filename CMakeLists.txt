@@ -25,7 +25,16 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(iris)
 
-if(IRIS_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+# Tests are needed when the global switch or any per-module IRIS_BUILD_TESTS_<MODULE> is on.
+set(_iris_any_tests ${IRIS_BUILD_TESTS})
+get_cmake_property(_iris_vars VARIABLES)
+foreach(_var IN LISTS _iris_vars)
+    if(_var MATCHES "^IRIS_BUILD_TESTS_" AND ${_var})
+        set(_iris_any_tests ON)
+    endif()
+endforeach()
+
+if(_iris_any_tests AND NOT CMAKE_CROSSCOMPILING)
     enable_testing()
     include(GoogleTest)
 
