@@ -39,3 +39,15 @@ models a non-queuing driver.
 `setup_packet.hpp` uses `request_type` (the spec's "Type" field: standard, class, vendor,
 reserved) and `recipient` as enum names. The accessor functions are `request_direction()`,
 `request_kind()`, and `request_recipient()`, so no function hides an enum type.
+
+## DD-008: Host requests carry the high-bandwidth transaction count and root port
+
+`hcd_transfer_request` gained `transactions_per_microframe` (1..3, USB-2.0 Table 9-14), because
+`max_packet_size` alone cannot tell one 1024-byte transaction from three. It also gained
+`root_port`, so a driver can cancel every transfer behind a port when that port detaches.
+
+## DD-009: Completions are never dropped
+
+Every submitted transfer, on either controller, ends in exactly one `transfer_complete` event,
+including cancellation, disconnect, and a new SETUP aborting EP0 stages. That event returns
+buffer ownership, so a driver must reserve room for it when it accepts the transfer.

@@ -44,6 +44,8 @@ struct hcd_transfer_request
     usb::transfer_type type{usb::transfer_type::control}; ///< Transfer type.
     usb::speed device_speed{usb::speed::full};            ///< Speed of the target device.
     uint16_t max_packet_size{0U};                         ///< wMaxPacketSize bits 10..0.
+    uint8_t transactions_per_microframe{1U}; ///< 1..3, high-speed periodic only (Table 9-14).
+    uint8_t root_port{0U};                   ///< 1-based root port the device sits behind.
     uint8_t interval{0U};                    ///< Periodic polling interval (bInterval).
     hcd_split_route split{};                 ///< Transaction-translator route, if any.
     const usb::setup_packet* setup{nullptr}; ///< Control transfers only; else nullptr.
@@ -96,6 +98,9 @@ struct hcd_capabilities
 /// @brief Host-side USB controller contract.
 /// @note Threading: every method is called from the single stack context; drivers queue
 ///       interrupt-sourced work and return it from @ref poll_event.
+/// @note Every pending transfer produces exactly one transfer_complete event, including when it
+///       is cancelled or its root port disconnects (status cancelled). Drivers must never drop a
+///       completion, because it is what returns buffer ownership to the caller.
 class host_controller
 {
 public:

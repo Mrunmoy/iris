@@ -78,6 +78,10 @@ struct dcd_capabilities
 ///       method here is ISR safe unless a driver documents otherwise.
 /// @note Buffers passed to @ref submit_transfer are caller-owned and must stay valid and
 ///       unmodified until the matching transfer_complete event (or @ref close_endpoint).
+/// @note Every submitted transfer produces exactly one transfer_complete event, including when it
+///       is cancelled. Drivers must never drop a completion, because it returns buffer ownership.
+/// @note A new SETUP aborts any pending EP0 Data or Status stage (USB 2.0 §5.5.5); the driver
+///       completes those stages as cancelled before reporting setup_received.
 /// @note Every method other than @ref init and @ref capabilities returns
 ///       @ref core::error::invalid_state when called before @ref init.
 /// @note On bus reset the driver completes every pending transfer as cancelled, clears the
