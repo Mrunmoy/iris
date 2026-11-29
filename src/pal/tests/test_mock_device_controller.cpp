@@ -145,10 +145,20 @@ TEST_F(pal_mock_dcd, init_resets_state_but_keeps_scripted_events)
     ASSERT_EQ(dcd.init(), error::ok);
     EXPECT_FALSE(dcd.is_connected());
     EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
     EXPECT_FALSE(dcd.is_open(k_ep1_in));
     EXPECT_FALSE(dcd.is_stalled(k_ep0_in));
     EXPECT_FALSE(dcd.has_pending(k_ep1_in));
-    EXPECT_EQ(dcd.pending_event_count(), 1U);
+
+    // The scripted SOF survives; the pending transfer still gets its completion (DD-009).
+    dcd_event event{};
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::sof);
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.endpoint, k_ep1_in);
+    EXPECT_EQ(event.status, transfer_status::cancelled);
+    EXPECT_FALSE(dcd.poll_event(event));
 }
 
 TEST_F(pal_mock_dcd, init_can_be_forced_to_fail)
@@ -198,10 +208,12 @@ TEST_F(pal_mock_dcd, disconnect_cancels_pending_transfers)
 
 // ── set_address ─────────────────────────────────────────────
 
-TEST_F(pal_mock_dcd, set_address_records_value)
+TEST_F(pal_mock_dcd, set_address_records_value_as_pending)
 {
+    // USB-2.0 §9.4.6 (p. 256) / DD-003: the old address stays until the status stage completes.
     EXPECT_EQ(dcd.set_address(127U), error::ok);
-    EXPECT_EQ(dcd.address(), 127U);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().value(), 127U);
     EXPECT_EQ(dcd.last_call().value().method, dcd_method::set_address);
     EXPECT_EQ(dcd.last_call().value().address, 127U);
 }
@@ -210,7 +222,113 @@ TEST_F(pal_mock_dcd, set_address_rejects_above_127)
 {
     ASSERT_EQ(dcd.set_address(5U), error::ok);
     EXPECT_EQ(dcd.set_address(128U), error::invalid_argument);
-    EXPECT_EQ(dcd.address(), 5U);
+    EXPECT_EQ(dcd.pending_address().value(), 5U);
+    EXPECT_EQ(dcd.address(), 0U);
+}
+
+TEST_F(pal_mock_dcd, no_pending_address_after_init)
+{
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, address_commits_when_zero_length_status_in_completes)
+{
+    ASSERT_EQ(dcd.set_address(7U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, std::span<uint8_t>{}), error::ok);
+    // Status stage submitted but not yet on the bus: still the old address.
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().value(), 7U);
+
+    ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U), error::ok);
+    EXPECT_EQ(dcd.address(), 7U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, failed_status_stage_discards_pending_address)
+{
+    constexpr std::array<transfer_status, 3> failures{
+        transfer_status::failed, transfer_status::stalled, transfer_status::cancelled};
+    for (const transfer_status status : failures)
+    {
+        ASSERT_EQ(dcd.set_address(9U), error::ok);
+        ASSERT_EQ(dcd.submit_transfer(k_ep0_in, std::span<uint8_t>{}), error::ok);
+        ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U, status), error::ok);
+        EXPECT_EQ(dcd.address(), 0U);
+        EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+        dcd.clear_events();
+    }
+}
+
+TEST_F(pal_mock_dcd, non_zero_length_in_completion_discards_pending_address)
+{
+    // SET_ADDRESS has no data stage, so a data-carrying IN is not its status stage.
+    std::array<uint8_t, 4> buffer{};
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 4U), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, out_completion_leaves_pending_address)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_out, std::span<uint8_t>{}), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep0_out, 0U), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().value(), 9U);
+}
+
+TEST_F(pal_mock_dcd, bus_reset_discards_pending_address)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.inject_bus_reset(speed::high), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, bus_reset_after_commit_clears_address)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, std::span<uint8_t>{}), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U), error::ok);
+    ASSERT_EQ(dcd.address(), 9U);
+    ASSERT_EQ(dcd.inject_bus_reset(speed::high), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+}
+
+TEST_F(pal_mock_dcd, superseding_setup_discards_pending_address)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.inject_setup({0x80U, 0x06U, 0x0100U, 0x0000U, 0x0012U}), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, superseding_setup_with_status_pending_discards_address)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, std::span<uint8_t>{}), error::ok);
+    ASSERT_EQ(dcd.inject_setup({0x80U, 0x06U, 0x0100U, 0x0000U, 0x0012U}), error::ok);
+    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
+}
+
+TEST_F(pal_mock_dcd, committed_address_survives_the_next_setup)
+{
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, std::span<uint8_t>{}), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U), error::ok);
+    ASSERT_EQ(dcd.inject_setup({0x80U, 0x06U, 0x0100U, 0x0000U, 0x0012U}), error::ok);
+    EXPECT_EQ(dcd.address(), 9U);
+}
+
+TEST_F(pal_mock_dcd, disconnect_discards_pending_address)
+{
+    ASSERT_EQ(dcd.connect(), error::ok);
+    ASSERT_EQ(dcd.set_address(9U), error::ok);
+    ASSERT_EQ(dcd.disconnect(), error::ok);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
 }
 
 // ── open / close ────────────────────────────────────────────
@@ -407,6 +525,92 @@ TEST_F(pal_mock_dcd, setup_clears_ep0_protocol_stall)
     EXPECT_FALSE(dcd.is_stalled(k_ep0_out));
 }
 
+TEST_F(pal_mock_dcd, setup_cancels_pending_ep0_in_stage_first)
+{
+    // USB-2.0 §5.5.5 (p. 43): a new SETUP aborts the previous control transfer's stages.
+    std::array<uint8_t, 18> descriptor{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, descriptor), error::ok);
+    ASSERT_EQ(dcd.inject_setup({0x80U, 0x06U, 0x0200U, 0x0000U, 0x0009U}), error::ok);
+    EXPECT_FALSE(dcd.has_pending(k_ep0_in));
+
+    dcd_event event{};
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.endpoint, k_ep0_in);
+    EXPECT_EQ(event.status, transfer_status::cancelled);
+    EXPECT_EQ(event.actual_length, 0U);
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::setup_received);
+    EXPECT_EQ(event.setup.w_value, 0x0200U);
+    EXPECT_FALSE(dcd.poll_event(event));
+}
+
+TEST_F(pal_mock_dcd, setup_cancels_pending_ep0_out_stage_first)
+{
+    std::array<uint8_t, 8> buffer{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_out, buffer), error::ok);
+    ASSERT_EQ(dcd.inject_setup({}), error::ok);
+    EXPECT_FALSE(dcd.has_pending(k_ep0_out));
+
+    dcd_event event{};
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.endpoint, k_ep0_out);
+    EXPECT_EQ(event.status, transfer_status::cancelled);
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::setup_received);
+    EXPECT_FALSE(dcd.poll_event(event));
+}
+
+TEST_F(pal_mock_dcd, setup_cancels_both_pending_ep0_stages_first)
+{
+    std::array<uint8_t, 8> out_buffer{};
+    std::array<uint8_t, 8> in_buffer{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_out, out_buffer), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, in_buffer), error::ok);
+    ASSERT_EQ(dcd.inject_setup({}), error::ok);
+
+    dcd_event event{};
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.endpoint, k_ep0_out);
+    EXPECT_EQ(event.status, transfer_status::cancelled);
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.endpoint, k_ep0_in);
+    EXPECT_EQ(event.status, transfer_status::cancelled);
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(event.type, dcd_event_type::setup_received);
+    EXPECT_FALSE(dcd.poll_event(event));
+    // EP0 is free for the new control transfer.
+    EXPECT_EQ(dcd.submit_transfer(k_ep0_in, in_buffer), error::ok);
+}
+
+TEST_F(pal_mock_dcd, setup_leaves_other_endpoints_pending)
+{
+    std::array<uint8_t, 8> buffer{};
+    ASSERT_EQ(dcd.open_endpoint(bulk(k_ep1_in)), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    ASSERT_EQ(dcd.inject_setup({}), error::ok);
+    EXPECT_TRUE(dcd.has_pending(k_ep1_in));
+    EXPECT_EQ(dcd.pending_event_count(), 1U);
+}
+
+TEST_F(pal_mock_dcd, setup_without_room_changes_nothing)
+{
+    std::array<uint8_t, 8> buffer{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
+    ASSERT_EQ(dcd.set_address(4U), error::ok);
+    ASSERT_EQ(dcd.stall_endpoint(k_ep0_out), error::ok);
+    while (dcd.inject_sof(0U) == error::ok)
+    {
+    }
+    EXPECT_EQ(dcd.inject_setup({}), error::queue_full);
+    EXPECT_TRUE(dcd.has_pending(k_ep0_in));
+    EXPECT_TRUE(dcd.is_stalled(k_ep0_out));
+    EXPECT_EQ(dcd.pending_address().value(), 4U);
+}
+
 TEST_F(pal_mock_dcd, setup_does_not_clear_other_stalls)
 {
     ASSERT_EQ(dcd.open_endpoint(bulk(k_ep1_in)), error::ok);
@@ -527,20 +731,113 @@ TEST_F(pal_mock_dcd, failed_suspend_injection_does_not_change_state)
     EXPECT_TRUE(dcd.is_stalled(k_ep0_in));
 }
 
-TEST_F(pal_mock_dcd, driver_generated_events_are_counted_when_dropped)
+// ── completion reservation (DD-009) ─────────────────────────
+
+/// Drain the queue, returning how many transfer_complete events arrived for @p endpoint.
+size_t drain_completions(mock_dcd& dcd, const endpoint_address endpoint,
+                         const transfer_status status)
+{
+    size_t count = 0U;
+    dcd_event event{};
+    for (size_t i = 0U; i < mock_dcd::k_event_capacity + 1U && dcd.poll_event(event); ++i)
+    {
+        const bool match = event.type == dcd_event_type::transfer_complete &&
+                           event.endpoint == endpoint && event.status == status;
+        count += match ? 1U : 0U;
+    }
+    return count;
+}
+
+TEST_F(pal_mock_dcd, scripted_events_cannot_use_a_reserved_completion_slot)
 {
     std::array<uint8_t, 4> buffer{};
     ASSERT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
+    for (size_t i = 0U; i + 1U < mock_dcd::k_event_capacity; ++i)
+    {
+        ASSERT_EQ(dcd.inject_sof(0U), error::ok);
+    }
+    dcd_event scripted{};
+    scripted.type = dcd_event_type::sof;
+    EXPECT_EQ(dcd.inject_sof(0U), error::queue_full);
+    EXPECT_EQ(dcd.inject_event(scripted), error::queue_full);
+    EXPECT_EQ(dcd.inject_vbus(true), error::queue_full);
+    EXPECT_EQ(dcd.pending_event_count(), mock_dcd::k_event_capacity - 1U);
+}
+
+TEST_F(pal_mock_dcd, submit_is_busy_when_no_completion_slot_can_be_reserved)
+{
+    std::array<uint8_t, 4> buffer{};
     for (size_t i = 0U; i < mock_dcd::k_event_capacity; ++i)
     {
         ASSERT_EQ(dcd.inject_sof(0U), error::ok);
     }
+    EXPECT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::busy);
+    EXPECT_FALSE(dcd.has_pending(k_ep0_in));
+    dcd_event event{};
+    ASSERT_TRUE(dcd.poll_event(event));
+    EXPECT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
+}
+
+TEST_F(pal_mock_dcd, disconnect_with_full_queue_still_delivers_one_cancellation)
+{
+    std::array<uint8_t, 4> buffer{};
     ASSERT_EQ(dcd.connect(), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
+    while (dcd.inject_sof(0U) == error::ok)
+    {
+    }
     ASSERT_EQ(dcd.disconnect(), error::ok);
     EXPECT_FALSE(dcd.has_pending(k_ep0_in));
-    EXPECT_EQ(dcd.dropped_event_count(), 1U);
-    dcd.clear_events();
-    EXPECT_EQ(dcd.dropped_event_count(), 0U);
+    EXPECT_EQ(dcd.pending_event_count(), mock_dcd::k_event_capacity);
+    EXPECT_EQ(drain_completions(dcd, k_ep0_in, transfer_status::cancelled), 1U);
+}
+
+TEST_F(pal_mock_dcd, close_with_full_queue_still_delivers_one_cancellation)
+{
+    std::array<uint8_t, 4> buffer{};
+    ASSERT_EQ(dcd.open_endpoint(bulk(k_ep1_in)), error::ok);
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    while (dcd.inject_sof(0U) == error::ok)
+    {
+    }
+    ASSERT_EQ(dcd.close_endpoint(k_ep1_in), error::ok);
+    EXPECT_EQ(drain_completions(dcd, k_ep1_in, transfer_status::cancelled), 1U);
+}
+
+TEST_F(pal_mock_dcd, every_accepted_transfer_yields_exactly_one_completion)
+{
+    std::array<uint8_t, 4> buffer{};
+    constexpr std::array<endpoint_address, 4> endpoints{k_ep0_out, k_ep0_in, k_ep1_in, k_ep2_out};
+    ASSERT_EQ(dcd.open_endpoint(bulk(k_ep1_in)), error::ok);
+    ASSERT_EQ(dcd.open_endpoint(bulk(k_ep2_out)), error::ok);
+    for (const endpoint_address ep : endpoints)
+    {
+        ASSERT_EQ(dcd.submit_transfer(ep, buffer), error::ok);
+    }
+    while (dcd.inject_sof(0U) == error::ok)
+    {
+    }
+    // One completes normally, a SETUP cannot fit, then a close and init cancel the rest.
+    ASSERT_EQ(dcd.complete_transfer(k_ep1_in, 4U), error::ok);
+    EXPECT_EQ(dcd.inject_setup({}), error::queue_full);
+    ASSERT_EQ(dcd.close_endpoint(k_ep2_out), error::ok);
+    ASSERT_EQ(dcd.init(), error::ok);
+
+    std::array<size_t, 4> seen{};
+    dcd_event event{};
+    for (size_t i = 0U; i < mock_dcd::k_event_capacity && dcd.poll_event(event); ++i)
+    {
+        for (size_t e = 0U; e < endpoints.size(); ++e)
+        {
+            const bool match =
+                event.type == dcd_event_type::transfer_complete && event.endpoint == endpoints[e];
+            seen[e] += match ? 1U : 0U;
+        }
+    }
+    for (const size_t count : seen)
+    {
+        EXPECT_EQ(count, 1U);
+    }
 }
 
 // ── bus reset ───────────────────────────────────────────────
@@ -555,6 +852,7 @@ TEST_F(pal_mock_dcd, bus_reset_cancels_transfers_resets_address_and_stalls)
 
     ASSERT_EQ(dcd.inject_bus_reset(speed::full), error::ok);
     EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
     EXPECT_FALSE(dcd.is_stalled(k_ep1_in));
     EXPECT_FALSE(dcd.has_pending(k_ep0_out));
     EXPECT_TRUE(dcd.is_open(k_ep1_in));
@@ -580,9 +878,9 @@ TEST_F(pal_mock_dcd, bus_reset_without_room_changes_nothing)
     {
         ASSERT_EQ(dcd.inject_sof(0U), error::ok);
     }
-    // One slot free, but the reset needs two (cancellation + bus_reset).
+    // The last slot is reserved for the cancellation, leaving no room for bus_reset itself.
     EXPECT_EQ(dcd.inject_bus_reset(speed::high), error::queue_full);
-    EXPECT_EQ(dcd.address(), 12U);
+    EXPECT_EQ(dcd.pending_address().value(), 12U);
     EXPECT_TRUE(dcd.has_pending(k_ep0_out));
 }
 
@@ -628,16 +926,29 @@ TEST_F(pal_mock_dcd, complete_longer_than_buffer_is_invalid_argument)
     EXPECT_TRUE(dcd.has_pending(k_ep0_in));
 }
 
-TEST_F(pal_mock_dcd, complete_with_full_queue_keeps_transfer_pending)
+TEST_F(pal_mock_dcd, complete_succeeds_with_scripted_queue_full)
 {
     std::array<uint8_t, 4> buffer{};
     ASSERT_EQ(dcd.submit_transfer(k_ep0_in, buffer), error::ok);
-    for (size_t i = 0U; i < mock_dcd::k_event_capacity; ++i)
+    while (dcd.inject_sof(0U) == error::ok)
     {
-        ASSERT_EQ(dcd.inject_sof(0U), error::ok);
     }
-    EXPECT_EQ(dcd.complete_transfer(k_ep0_in, 4U), error::queue_full);
-    EXPECT_TRUE(dcd.has_pending(k_ep0_in));
+    EXPECT_EQ(dcd.complete_transfer(k_ep0_in, 4U), error::ok);
+    EXPECT_FALSE(dcd.has_pending(k_ep0_in));
+    EXPECT_EQ(drain_completions(dcd, k_ep0_in, transfer_status::completed), 1U);
+}
+
+TEST_F(pal_mock_dcd, complete_out_succeeds_with_scripted_queue_full)
+{
+    std::array<uint8_t, 4> buffer{};
+    constexpr std::array<uint8_t, 2> host_data{1U, 2U};
+    ASSERT_EQ(dcd.submit_transfer(k_ep0_out, buffer), error::ok);
+    while (dcd.inject_sof(0U) == error::ok)
+    {
+    }
+    EXPECT_EQ(dcd.complete_out_transfer(k_ep0_out, host_data), error::ok);
+    EXPECT_EQ(buffer[1], 2U);
+    EXPECT_EQ(drain_completions(dcd, k_ep0_out, transfer_status::completed), 1U);
 }
 
 TEST_F(pal_mock_dcd, complete_out_transfer_copies_host_data)
@@ -704,10 +1015,10 @@ TEST_F(pal_mock_dcd, set_result_is_sticky_until_cleared)
     dcd.set_result(dcd_method::set_address, error::invalid_argument);
     EXPECT_EQ(dcd.set_address(1U), error::invalid_argument);
     EXPECT_EQ(dcd.set_address(2U), error::invalid_argument);
-    EXPECT_EQ(dcd.address(), 0U);
+    EXPECT_EQ(dcd.pending_address().err(), error::not_found);
     dcd.set_result(dcd_method::set_address, error::ok);
     EXPECT_EQ(dcd.set_address(3U), error::ok);
-    EXPECT_EQ(dcd.address(), 3U);
+    EXPECT_EQ(dcd.pending_address().value(), 3U);
 }
 
 TEST_F(pal_mock_dcd, fail_next_takes_precedence_over_set_result)

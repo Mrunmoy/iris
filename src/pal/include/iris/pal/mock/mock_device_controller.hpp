@@ -5,7 +5,9 @@
 /// @brief Scriptable @ref iris::pal::device_controller test double.
 /// @note Enforces the frozen DCD contract rules so device-stack tests fail on misuse:
 ///       EP0 is open after init(); every operation before init() is invalid_state; one pending
-///       transfer per endpoint (busy); unknown endpoints are not_found.
+///       transfer per endpoint (busy); unknown endpoints are not_found; every accepted transfer
+///       yields exactly one transfer_complete (DD-009); a SETUP aborts pending EP0 stages
+///       (USB-2.0 §5.5.5); SET_ADDRESS takes effect after its status stage (USB-2.0 §9.4.6).
 
 #pragma once
 
@@ -61,9 +63,10 @@ struct dcd_call
 ///       sticky one (@ref set_result); a forced error returns before any state change. Every
 ///       mutating call is logged with the value returned; const methods and @ref poll_event
 ///       are not logged.
-/// @note Events the "driver" generates itself (cancellations on close, disconnect, bus reset)
-///       are counted in @ref dropped_event_count if the queue is full. Scripting helpers
-///       instead fail with @ref core::error::queue_full and change nothing.
+/// @note Completions are never dropped (DD-009): every accepted transfer reserves one event
+///       slot until its transfer_complete is queued. @ref submit_transfer returns
+///       @ref core::error::busy when no slot can be reserved, and scripting helpers fail with
+///       @ref core::error::queue_full, changing nothing, when they would need a reserved slot.
 template <size_t LogCapacity = 64U, size_t EventCapacity = 32U>
 class mock_device_controller final : public device_controller
 {
@@ -94,8 +97,8 @@ public:
 
     /// @brief Reset all endpoint, address, and bus state and open EP0 in both directions.
     /// @return @ref core::error::ok or a forced error.
-    /// @note Pending transfers are discarded without events; queued events and the call log
-    ///       are kept, since they belong to the test script.
+    /// @note Pending transfers complete as cancelled into their reserved slots; queued events
+    ///       and the call log are kept, since they belong to the test script.
     [[nodiscard]] core::error init() noexcept override
     {
         dcd_call call{};
@@ -103,6 +106,7 @@ public:
         core::error err = forced(dcd_method::init);
         if (err == core::error::ok)
         {
+            cancel_all_pending();
             m_endpoints = {};
             for (const usb::direction dir : {usb::direction::out, usb::direction::in})
             {
@@ -113,6 +117,7 @@ public:
                                         k_ep0_max_packet_size, 1U, 0U};
             }
             m_address = 0U;
+            m_address_pending = false;
             m_connected = false;
             m_suspended = false;
             m_initialised = true;
@@ -139,7 +144,8 @@ public:
         return finish(call, err);
     }
 
-    /// @brief Detach from the bus; every pending transfer completes as cancelled.
+    /// @brief Detach from the bus; every pending transfer completes as cancelled and a pending
+    ///        SET_ADDRESS is discarded.
     /// @return @ref core::error::ok, or @ref core::error::invalid_state when not connected.
     [[nodiscard]] core::error disconnect() noexcept override
     {
@@ -153,6 +159,7 @@ public:
         if (err == core::error::ok)
         {
             cancel_all_pending();
+            m_address_pending = false;
             m_connected = false;
             m_suspended = false;
         }
@@ -167,8 +174,7 @@ public:
 
     // ── addressing ───────────────────────────────────────────
 
-    /// @brief Record the device address. The mock applies it immediately; tests check the
-    ///        USB-2.0 §9.4.6 ordering through the call log.
+    /// @brief Hold @p address pending until the SET_ADDRESS status stage completes.
     /// @param address New address.
     /// @return @ref core::error::ok, @ref core::error::invalid_state, or
     ///         @ref core::error::invalid_argument when above 127.
@@ -186,7 +192,10 @@ public:
         }
         if (err == core::error::ok)
         {
-            m_address = address;
+            // USB-2.0 §9.4.6 (DD-003): the device keeps its old address until the status stage
+            // completes, so the new one is only committed in complete().
+            m_pending_address = address;
+            m_address_pending = true;
         }
         return finish(call, err);
     }
@@ -253,7 +262,8 @@ public:
     /// @return @ref core::error::ok, @ref core::error::invalid_state,
     ///         @ref core::error::invalid_argument (reserved address bits),
     ///         @ref core::error::not_found, @ref core::error::stall, or
-    ///         @ref core::error::busy.
+    ///         @ref core::error::busy (transfer already pending, or no event slot left to
+    ///         reserve for the completion).
     [[nodiscard]] core::error submit_transfer(const usb::endpoint_address address,
                                               const std::span<uint8_t> buffer) noexcept override
     {
@@ -265,6 +275,10 @@ public:
         if (err == core::error::ok)
         {
             err = validate_submit(address);
+        }
+        if (err == core::error::ok && !has_unreserved_room(1U))
+        {
+            err = core::error::busy;
         }
         if (err == core::error::ok)
         {
@@ -356,20 +370,23 @@ public:
 
     /// @brief Queue an arbitrary event without side effects.
     /// @param event Event to deliver.
-    /// @return @ref core::error::ok or @ref core::error::queue_full.
+    /// @return @ref core::error::ok, or @ref core::error::queue_full when only slots reserved
+    ///         for pending completions remain.
     [[nodiscard]] core::error inject_event(const dcd_event& event) noexcept
     {
-        return m_events.push(event) ? core::error::ok : core::error::queue_full;
+        return has_unreserved_room(1U) && m_events.push(event) ? core::error::ok
+                                                               : core::error::queue_full;
     }
 
     /// @brief Simulate a bus reset: pending transfers complete as cancelled (queued first),
-    ///        address returns to 0, stalls clear, suspend ends, then bus_reset is queued.
+    ///        the current and pending address clear, stalls clear, suspend ends, then
+    ///        bus_reset is queued.
     /// @param bus_speed Negotiated speed to report.
-    /// @return @ref core::error::ok, or @ref core::error::queue_full (nothing changed) when the
-    ///         cancellations and the reset do not all fit.
+    /// @return @ref core::error::ok, or @ref core::error::queue_full (nothing changed) when no
+    ///         unreserved slot is left for bus_reset.
     [[nodiscard]] core::error inject_bus_reset(const usb::speed bus_speed) noexcept
     {
-        if (m_events.free_space() < pending_count() + 1U)
+        if (!has_unreserved_room(1U))
         {
             return core::error::queue_full;
         }
@@ -379,6 +396,7 @@ public:
             ep.stalled = false;
         }
         m_address = 0U;
+        m_address_pending = false;
         m_suspended = false;
         dcd_event event{};
         event.type = dcd_event_type::bus_reset;
@@ -386,22 +404,29 @@ public:
         return inject_event(event);
     }
 
-    /// @brief Queue a setup_received event and clear the EP0 protocol stall
-    ///        (USB-2.0 §8.5.3.4).
+    /// @brief Deliver a SETUP: cancel pending EP0 OUT then IN stages (USB-2.0 §5.5.5), discard
+    ///        a pending SET_ADDRESS, clear the EP0 protocol stall (USB-2.0 §8.5.3.4), then
+    ///        queue setup_received.
     /// @param setup SETUP data to deliver.
-    /// @return @ref core::error::ok or @ref core::error::queue_full (stall untouched).
+    /// @return @ref core::error::ok, or @ref core::error::queue_full (nothing changed) when no
+    ///         unreserved slot is left for setup_received.
     [[nodiscard]] core::error inject_setup(const usb::setup_packet& setup) noexcept
     {
+        if (!has_unreserved_room(1U))
+        {
+            return core::error::queue_full;
+        }
+        endpoint_state& ep0_out = m_endpoints[index_of(usb::endpoint_address{0x00U})];
+        endpoint_state& ep0_in = m_endpoints[index_of(usb::endpoint_address{0x80U})];
+        cancel_pending(ep0_out);
+        cancel_pending(ep0_in);
+        m_address_pending = false;
+        ep0_out.stalled = false;
+        ep0_in.stalled = false;
         dcd_event event{};
         event.type = dcd_event_type::setup_received;
         event.setup = setup;
-        const core::error err = inject_event(event);
-        if (err == core::error::ok)
-        {
-            m_endpoints[index_of(usb::endpoint_address{0x00U})].stalled = false;
-            m_endpoints[index_of(usb::endpoint_address{0x80U})].stalled = false;
-        }
-        return err;
+        return inject_event(event);
     }
 
     /// @brief Queue a suspend event and enter the suspended state.
@@ -444,9 +469,11 @@ public:
     /// @param address Endpoint with a pending transfer.
     /// @param actual_length Bytes the "bus" moved; at most the submitted buffer size.
     /// @param status Completion status to report.
-    /// @return @ref core::error::ok, @ref core::error::not_found (nothing pending),
-    ///         @ref core::error::invalid_argument (length too large), or
-    ///         @ref core::error::queue_full; on error the transfer stays pending.
+    /// @return @ref core::error::ok, @ref core::error::not_found (nothing pending), or
+    ///         @ref core::error::invalid_argument (length too large); on error the transfer
+    ///         stays pending. The completion always fits in its reserved slot.
+    /// @note A completion on EP0 IN decides a pending SET_ADDRESS: a successful zero-length
+    ///       status stage commits it, any other result discards it (USB-2.0 §9.4.6).
     [[nodiscard]] core::error
     complete_transfer(const usb::endpoint_address address, const uint32_t actual_length,
                       const transfer_status status = transfer_status::completed) noexcept
@@ -460,10 +487,6 @@ public:
         {
             return core::error::invalid_argument;
         }
-        if (m_events.full())
-        {
-            return core::error::queue_full;
-        }
         complete(ep, status, actual_length);
         return core::error::ok;
     }
@@ -472,9 +495,9 @@ public:
     /// @param address OUT endpoint with a pending transfer.
     /// @param data Bytes the host sent; copied to the start of the buffer.
     /// @return @ref core::error::ok, @ref core::error::not_found,
-    ///         @ref core::error::invalid_argument (IN endpoint),
-    ///         @ref core::error::invalid_length (more data than buffer), or
-    ///         @ref core::error::queue_full; on error nothing is copied.
+    ///         @ref core::error::invalid_argument (IN endpoint), or
+    ///         @ref core::error::invalid_length (more data than buffer); on error nothing is
+    ///         copied.
     [[nodiscard]] core::error complete_out_transfer(const usb::endpoint_address address,
                                                     const std::span<const uint8_t> data) noexcept
     {
@@ -491,10 +514,6 @@ public:
         {
             return core::error::invalid_length;
         }
-        if (m_events.full())
-        {
-            return core::error::queue_full;
-        }
         for (size_t i = 0U; i < data.size(); ++i)
         {
             ep.buffer[i] = data[i];
@@ -509,17 +528,10 @@ public:
         return m_events.size();
     }
 
-    /// @brief Return the number of driver-generated events lost to a full queue.
-    [[nodiscard]] size_t dropped_event_count() const noexcept
-    {
-        return m_dropped_events;
-    }
-
-    /// @brief Discard queued events and reset the dropped-event counter.
+    /// @brief Discard queued events, including completions already delivered to the queue.
     void clear_events() noexcept
     {
         m_events.clear();
-        m_dropped_events = 0U;
     }
 
     // ── inspection ───────────────────────────────────────────
@@ -542,10 +554,21 @@ public:
         return m_suspended;
     }
 
-    /// @brief Return the last address accepted by @ref set_address (0 after init/reset).
+    /// @brief Return the address the device currently answers at (0 after init/reset).
     [[nodiscard]] uint8_t address() const noexcept
     {
         return m_address;
+    }
+
+    /// @brief Return the address awaiting its SET_ADDRESS status stage.
+    /// @return The pending address, or @ref core::error::not_found when none is pending.
+    [[nodiscard]] core::result<uint8_t> pending_address() const noexcept
+    {
+        if (!m_address_pending)
+        {
+            return core::error::not_found;
+        }
+        return m_pending_address;
     }
 
     /// @brief Return true if @p address is open.
@@ -747,6 +770,13 @@ private:
         return err;
     }
 
+    // Every pending transfer owns one queue slot for its completion (DD-009); scripted events
+    // may only use what is left, so the queue can never overflow on a completion.
+    [[nodiscard]] bool has_unreserved_room(const size_t needed) const noexcept
+    {
+        return m_events.size() + pending_count() + needed <= EventCapacity;
+    }
+
     [[nodiscard]] size_t pending_count() const noexcept
     {
         size_t count = 0U;
@@ -765,12 +795,20 @@ private:
         event.endpoint = ep.config.address;
         event.status = status;
         event.actual_length = actual_length;
+        const bool is_ep0_in = ep.config.address == usb::endpoint_address{0x80U};
+        if (is_ep0_in && m_address_pending)
+        {
+            // SET_ADDRESS has no data stage, so the next EP0 IN is its status stage.
+            if (status == transfer_status::completed && ep.buffer.empty())
+            {
+                m_address = m_pending_address;
+            }
+            m_address_pending = false;
+        }
         ep.pending = false;
         ep.buffer = {};
-        if (!m_events.push(event))
-        {
-            ++m_dropped_events;
-        }
+        // Cannot fail: this transfer's slot was reserved when it was accepted.
+        [[maybe_unused]] const bool queued = m_events.push(event);
     }
 
     void cancel_pending(endpoint_state& ep) noexcept
@@ -795,8 +833,9 @@ private:
     std::array<core::error, k_dcd_method_count> m_one_shot{};
     detail::fixed_queue<dcd_event, EventCapacity> m_events{};
     detail::call_log<dcd_call, LogCapacity> m_log{};
-    size_t m_dropped_events{0U};
     uint8_t m_address{0U};
+    uint8_t m_pending_address{0U};
+    bool m_address_pending{false};
     bool m_initialised{false};
     bool m_connected{false};
     bool m_suspended{false};

@@ -6,7 +6,9 @@
 /// @note Enforces the frozen HCD contract rules so host-stack tests fail on misuse: every
 ///       operation before init() is invalid_state, ports are 1-based (not_found otherwise),
 ///       transfer slots are bounded (no_buffer), one pending transfer per device endpoint
-///       (busy), and unknown handles are not_found.
+///       (busy), unknown handles are not_found, transactions_per_microframe follows
+///       USB-2.0 Table 9-14, and every accepted transfer yields exactly one transfer_complete
+///       (DD-009), including when its root port disconnects.
 
 #pragma once
 
@@ -60,8 +62,12 @@ struct hcd_call
 ///       sticky one (@ref set_result); a forced error returns before any state change.
 ///       Mutating calls are logged; const methods and @ref poll_event are not.
 /// @note Port state is scripted with inject_connect / inject_disconnect /
-///       complete_port_reset. Requests carry no port, so a disconnect does not cancel
-///       transfers; script their completion explicitly.
+///       complete_port_reset. A disconnect cancels every pending transfer whose root_port
+///       matches (DD-008).
+/// @note Completions are never dropped (DD-009): every accepted transfer reserves one event
+///       slot until its transfer_complete is queued. @ref submit_transfer returns
+///       @ref core::error::no_buffer when no slot can be reserved, and scripting helpers fail
+///       with @ref core::error::queue_full, changing nothing, when they would need one.
 template <size_t LogCapacity = 64U, size_t EventCapacity = 32U, size_t SlotCapacity = 8U,
           uint8_t PortCapacity = 4U>
 class mock_host_controller final : public host_controller
@@ -100,10 +106,10 @@ public:
 
     // ── lifecycle ────────────────────────────────────────────
 
-    /// @brief Unpower and disconnect every port and drop every pending transfer.
+    /// @brief Unpower and disconnect every port and cancel every pending transfer.
     /// @return @ref core::error::ok or a forced error.
-    /// @note Pending transfers are discarded without events; queued events and the call log
-    ///       are kept, since they belong to the test script.
+    /// @note Pending transfers complete as cancelled into their reserved slots; queued events
+    ///       and the call log are kept, since they belong to the test script.
     [[nodiscard]] core::error init() noexcept override
     {
         hcd_call call{};
@@ -111,8 +117,11 @@ public:
         const core::error err = forced(hcd_method::init);
         if (err == core::error::ok)
         {
+            for (slot& s : m_slots)
+            {
+                cancel_if_pending(s);
+            }
             m_ports = {};
-            m_slots = {};
             m_initialised = true;
         }
         return finish(call, err);
@@ -181,8 +190,11 @@ public:
     /// @brief Accept a transfer into a free slot.
     /// @param request Transfer description; copied, referenced memory is retained.
     /// @return A non-zero handle, or @ref core::error::invalid_state,
-    ///         @ref core::error::invalid_argument, @ref core::error::busy (endpoint already has
-    ///         a pending transfer), or @ref core::error::no_buffer (slots exhausted).
+    ///         @ref core::error::invalid_argument (bad address, endpoint, root_port, packet
+    ///         size, SETUP presence, or a transaction count Table 9-14 forbids),
+    ///         @ref core::error::busy (endpoint already has a pending transfer), or
+    ///         @ref core::error::no_buffer (slots exhausted, or no event slot left to reserve
+    ///         for the completion).
     [[nodiscard]] core::result<hcd_transfer_handle>
     submit_transfer(const hcd_transfer_request& request) noexcept override
     {
@@ -198,7 +210,8 @@ public:
         if (err == core::error::ok)
         {
             free_slot = find_free_slot();
-            err = free_slot == SlotCapacity ? core::error::no_buffer : core::error::ok;
+            err = free_slot == SlotCapacity || !has_unreserved_room(1U) ? core::error::no_buffer
+                                                                        : core::error::ok;
         }
         if (err != core::error::ok)
         {
@@ -292,20 +305,33 @@ public:
         return err;
     }
 
-    /// @brief Detach the device on @p port and queue port_disconnected.
+    /// @brief Detach the device on @p port: every pending transfer on that root port
+    ///        completes as cancelled (queued first, in slot order), then port_disconnected.
     /// @param port 1-based root port.
     /// @return @ref core::error::ok, @ref core::error::not_found, or
-    ///         @ref core::error::queue_full (state unchanged).
+    ///         @ref core::error::queue_full (nothing changed) when no unreserved slot is left
+    ///         for port_disconnected.
     [[nodiscard]] core::error inject_disconnect(const uint8_t port) noexcept
     {
-        const core::error err = inject_port_event(hcd_event_type::port_disconnected, port);
-        if (err == core::error::ok)
+        if (!valid_port(port))
         {
-            const bool powered = port_state_of(port).powered;
-            port_state_of(port) = port_state{};
-            port_state_of(port).powered = powered;
+            return core::error::not_found;
         }
-        return err;
+        if (!has_unreserved_room(1U))
+        {
+            return core::error::queue_full;
+        }
+        for (slot& s : m_slots)
+        {
+            if (s.in_use && s.request.root_port == port)
+            {
+                cancel_if_pending(s);
+            }
+        }
+        const bool powered = port_state_of(port).powered;
+        port_state_of(port) = port_state{};
+        port_state_of(port).powered = powered;
+        return inject_port_event(hcd_event_type::port_disconnected, port);
     }
 
     /// @brief Queue port_overcurrent for @p port.
@@ -353,19 +379,21 @@ public:
 
     /// @brief Queue an arbitrary event without side effects.
     /// @param event Event to deliver.
-    /// @return @ref core::error::ok or @ref core::error::queue_full.
+    /// @return @ref core::error::ok, or @ref core::error::queue_full when only slots reserved
+    ///         for pending completions remain.
     [[nodiscard]] core::error inject_event(const hcd_event& event) noexcept
     {
-        return m_events.push(event) ? core::error::ok : core::error::queue_full;
+        return has_unreserved_room(1U) && m_events.push(event) ? core::error::ok
+                                                               : core::error::queue_full;
     }
 
     /// @brief Finish a pending transfer and queue its completion.
     /// @param handle Pending transfer.
     /// @param status Completion status to report.
     /// @param actual_length Data-stage bytes moved; at most the request buffer size.
-    /// @return @ref core::error::ok, @ref core::error::not_found,
-    ///         @ref core::error::invalid_argument (length too large), or
-    ///         @ref core::error::queue_full; on error the transfer stays pending.
+    /// @return @ref core::error::ok, @ref core::error::not_found, or
+    ///         @ref core::error::invalid_argument (length too large); on error the transfer
+    ///         stays pending. The completion always fits in its reserved slot.
     [[nodiscard]] core::error complete_transfer(const hcd_transfer_handle handle,
                                                 const hcd_transfer_status status,
                                                 const uint32_t actual_length) noexcept
@@ -379,10 +407,6 @@ public:
         {
             return core::error::invalid_argument;
         }
-        if (m_events.full())
-        {
-            return core::error::queue_full;
-        }
         complete(m_slots[index], status, actual_length);
         return core::error::ok;
     }
@@ -391,9 +415,9 @@ public:
     /// @param handle Pending IN transfer (for control: bmRequestType D7 set).
     /// @param data Bytes the device sent; copied to the start of the buffer.
     /// @return @ref core::error::ok, @ref core::error::not_found,
-    ///         @ref core::error::invalid_argument (OUT transfer),
-    ///         @ref core::error::invalid_length (more data than buffer), or
-    ///         @ref core::error::queue_full; on error nothing is copied.
+    ///         @ref core::error::invalid_argument (OUT transfer), or
+    ///         @ref core::error::invalid_length (more data than buffer); on error nothing is
+    ///         copied.
     [[nodiscard]] core::error complete_in_transfer(const hcd_transfer_handle handle,
                                                    const std::span<const uint8_t> data) noexcept
     {
@@ -410,10 +434,6 @@ public:
         if (data.size() > target.request.buffer.size())
         {
             return core::error::invalid_length;
-        }
-        if (m_events.full())
-        {
-            return core::error::queue_full;
         }
         for (size_t i = 0U; i < data.size(); ++i)
         {
@@ -436,17 +456,10 @@ public:
         return m_events.size();
     }
 
-    /// @brief Return the number of driver-generated events lost to a full queue.
-    [[nodiscard]] size_t dropped_event_count() const noexcept
-    {
-        return m_dropped_events;
-    }
-
-    /// @brief Discard queued events and reset the dropped-event counter.
+    /// @brief Discard queued events, including completions already delivered to the queue.
     void clear_events() noexcept
     {
         m_events.clear();
-        m_dropped_events = 0U;
     }
 
     // ── inspection ───────────────────────────────────────────
@@ -592,6 +605,27 @@ private:
 
     static constexpr uint16_t k_max_packet_size_mask = 0x07FFU; // Table 9-13 bits 10..0.
 
+    // USB-2.0 §9.6.6 Table 9-14: wMaxPacketSize bits 10..0 allowed for 1, 2, and 3 high-speed
+    // periodic transactions per microframe; bits 12..11 = 11 (a fourth) is reserved.
+    static constexpr uint8_t k_max_transactions_per_microframe = 3U;
+    static constexpr uint16_t k_max_high_bandwidth_packet = 1024U;
+    static constexpr std::array<uint16_t, k_max_transactions_per_microframe + 1U>
+        k_min_packet_for_transactions{0U, 1U, 513U, 683U};
+
+    [[nodiscard]] static bool valid_transactions(const hcd_transfer_request& request) noexcept
+    {
+        const uint8_t count = request.transactions_per_microframe;
+        const bool periodic = request.type == usb::transfer_type::interrupt ||
+                              request.type == usb::transfer_type::isochronous;
+        if (!periodic || request.device_speed != usb::speed::high)
+        {
+            return count == 1U;
+        }
+        return count >= 1U && count <= k_max_transactions_per_microframe &&
+               request.max_packet_size >= k_min_packet_for_transactions[count] &&
+               request.max_packet_size <= k_max_high_bandwidth_packet;
+    }
+
     [[nodiscard]] static usb::direction data_direction(const hcd_transfer_request& request) noexcept
     {
         // Control data stages follow bmRequestType D7 (USB-2.0 Table 9-2), not the EP0 address.
@@ -652,8 +686,9 @@ private:
         }
         const bool is_control = request.type == usb::transfer_type::control;
         if (request.device_address > usb::k_max_device_address || !request.endpoint.is_valid() ||
-            request.max_packet_size == 0U || request.max_packet_size > k_max_packet_size_mask ||
-            is_control != (request.setup != nullptr))
+            !valid_port(request.root_port) || request.max_packet_size == 0U ||
+            request.max_packet_size > k_max_packet_size_mask ||
+            is_control != (request.setup != nullptr) || !valid_transactions(request))
         {
             return core::error::invalid_argument;
         }
@@ -711,6 +746,21 @@ private:
         return hcd_transfer_handle{m_next_handle};
     }
 
+    // Every pending transfer owns one queue slot for its completion (DD-009); scripted events
+    // may only use what is left, so the queue can never overflow on a completion.
+    [[nodiscard]] bool has_unreserved_room(const size_t needed) const noexcept
+    {
+        return m_events.size() + pending_transfer_count() + needed <= EventCapacity;
+    }
+
+    void cancel_if_pending(slot& target) noexcept
+    {
+        if (target.in_use)
+        {
+            complete(target, hcd_transfer_status::cancelled, 0U);
+        }
+    }
+
     [[nodiscard]] core::error inject_port_event(const hcd_event_type type,
                                                 const uint8_t port) noexcept
     {
@@ -733,10 +783,8 @@ private:
         event.status = status;
         event.actual_length = actual_length;
         target = slot{};
-        if (!m_events.push(event))
-        {
-            ++m_dropped_events;
-        }
+        // Cannot fail: this transfer's slot was reserved when it was accepted.
+        [[maybe_unused]] const bool queued = m_events.push(event);
     }
 
     hcd_capabilities m_caps;
@@ -746,7 +794,6 @@ private:
     std::array<core::error, k_hcd_method_count> m_one_shot{};
     detail::fixed_queue<hcd_event, EventCapacity> m_events{};
     detail::call_log<hcd_call, LogCapacity> m_log{};
-    size_t m_dropped_events{0U};
     uint16_t m_next_handle{0U};
     uint16_t m_frame_number{0U};
     bool m_initialised{false};

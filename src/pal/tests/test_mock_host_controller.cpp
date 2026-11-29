@@ -35,10 +35,11 @@ constexpr endpoint_address k_ep1_in{0x81U};
 constexpr endpoint_address k_ep2_out{0x02U};
 
 hcd_transfer_request control_request(const setup_packet& setup, const std::span<uint8_t> buffer,
-                                     const uint8_t device = 0U)
+                                     const uint8_t device = 0U, const uint8_t port = 1U)
 {
     hcd_transfer_request request{};
     request.device_address = device;
+    request.root_port = port;
     request.endpoint = k_ep0;
     request.type = transfer_type::control;
     request.max_packet_size = 64U;
@@ -48,14 +49,32 @@ hcd_transfer_request control_request(const setup_packet& setup, const std::span<
 }
 
 hcd_transfer_request bulk_request(const endpoint_address endpoint, const std::span<uint8_t> buffer,
-                                  const uint8_t device = 1U)
+                                  const uint8_t device = 1U, const uint8_t port = 1U)
 {
     hcd_transfer_request request{};
     request.device_address = device;
+    request.root_port = port;
     request.endpoint = endpoint;
     request.type = transfer_type::bulk;
     request.device_speed = speed::high;
     request.max_packet_size = 512U;
+    request.buffer = buffer;
+    return request;
+}
+
+hcd_transfer_request periodic_request(const transfer_type type, const speed device_speed,
+                                      const uint16_t mps, const uint8_t transactions,
+                                      const std::span<uint8_t> buffer)
+{
+    hcd_transfer_request request{};
+    request.device_address = 1U;
+    request.root_port = 1U;
+    request.endpoint = k_ep1_in;
+    request.type = type;
+    request.device_speed = device_speed;
+    request.max_packet_size = mps;
+    request.transactions_per_microframe = transactions;
+    request.interval = 1U;
     request.buffer = buffer;
     return request;
 }
@@ -142,8 +161,15 @@ TEST_F(pal_mock_hcd, init_resets_ports_and_transfers)
     EXPECT_FALSE(hcd.is_port_connected(1U));
     EXPECT_EQ(hcd.pending_transfer_count(), 0U);
     EXPECT_EQ(hcd.pending_request(handle).err(), error::not_found);
-    // Scripted events survive re-initialisation.
-    EXPECT_EQ(hcd.pending_event_count(), 1U);
+    // Scripted events survive re-initialisation and the transfer still completes (DD-009).
+    hcd_event event{};
+    ASSERT_TRUE(hcd.poll_event(event));
+    EXPECT_EQ(event.type, hcd_event_type::port_connected);
+    ASSERT_TRUE(hcd.poll_event(event));
+    EXPECT_EQ(event.type, hcd_event_type::transfer_complete);
+    EXPECT_EQ(event.handle, handle);
+    EXPECT_EQ(event.status, hcd_transfer_status::cancelled);
+    EXPECT_FALSE(hcd.poll_event(event));
 }
 
 // ── root ports ──────────────────────────────────────────────
@@ -302,6 +328,12 @@ TEST_F(pal_mock_hcd, submit_rejects_invalid_requests)
     request.setup = &k_get_device_descriptor;
     EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
 
+    // root_port is 1-based and bounded by the reported root port count (DD-008).
+    request = bulk_request(k_ep1_in, buffer, 1U, 0U);
+    EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
+    request = bulk_request(k_ep1_in, buffer, 1U, 3U);
+    EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
+
     EXPECT_EQ(hcd.pending_transfer_count(), 0U);
     EXPECT_EQ(hcd.last_call().value().result, error::invalid_argument);
 }
@@ -391,15 +423,290 @@ TEST_F(pal_mock_hcd, cancel_unknown_handle_is_not_found)
     EXPECT_EQ(hcd.cancel_transfer(handle), error::not_found);
 }
 
-TEST_F(pal_mock_hcd, cancel_with_full_queue_counts_a_dropped_event)
+/// Drain the queue, returning how many transfer_complete events carried @p handle and @p status.
+size_t drain_completions(mock_hcd& hcd, const hcd_transfer_handle handle,
+                         const hcd_transfer_status status)
+{
+    size_t count = 0U;
+    hcd_event event{};
+    for (size_t i = 0U; i < mock_hcd::k_event_capacity + 1U && hcd.poll_event(event); ++i)
+    {
+        const bool match = event.type == hcd_event_type::transfer_complete &&
+                           event.handle == handle && event.status == status;
+        count += match ? 1U : 0U;
+    }
+    return count;
+}
+
+/// Fill every unreserved event slot with scripted over-current events.
+void fill_scripted_events(mock_hcd& hcd)
+{
+    for (size_t i = 0U; i < mock_hcd::k_event_capacity; ++i)
+    {
+        if (hcd.inject_overcurrent(2U) != error::ok)
+        {
+            return;
+        }
+    }
+}
+
+TEST_F(pal_mock_hcd, cancel_with_full_queue_still_delivers_one_completion)
 {
     const hcd_transfer_handle handle = submit_ok(bulk_request(k_ep1_in, buffer));
+    fill_scripted_events(hcd);
+    EXPECT_EQ(hcd.pending_event_count(), mock_hcd::k_event_capacity - 1U);
+    EXPECT_EQ(hcd.cancel_transfer(handle), error::ok);
+    EXPECT_EQ(hcd.pending_event_count(), mock_hcd::k_event_capacity);
+    EXPECT_EQ(drain_completions(hcd, handle, hcd_transfer_status::cancelled), 1U);
+}
+
+TEST_F(pal_mock_hcd, scripted_events_cannot_use_a_reserved_completion_slot)
+{
+    std::array<uint8_t, 8> other{};
+    submit_ok(bulk_request(k_ep1_in, buffer));
+    submit_ok(bulk_request(k_ep2_out, other));
+    fill_scripted_events(hcd);
+    EXPECT_EQ(hcd.pending_event_count(), mock_hcd::k_event_capacity - 2U);
+    EXPECT_EQ(hcd.inject_event(hcd_event{}), error::queue_full);
+    EXPECT_EQ(hcd.inject_connect(1U), error::queue_full);
+}
+
+TEST_F(pal_mock_hcd, submit_is_no_buffer_when_no_completion_slot_can_be_reserved)
+{
     for (size_t i = 0U; i < mock_hcd::k_event_capacity; ++i)
     {
         ASSERT_EQ(hcd.inject_overcurrent(1U), error::ok);
     }
-    EXPECT_EQ(hcd.cancel_transfer(handle), error::ok);
-    EXPECT_EQ(hcd.dropped_event_count(), 1U);
+    EXPECT_EQ(hcd.submit_transfer(bulk_request(k_ep1_in, buffer)).err(), error::no_buffer);
+    EXPECT_EQ(hcd.pending_transfer_count(), 0U);
+    hcd_event event{};
+    ASSERT_TRUE(hcd.poll_event(event));
+    submit_ok(bulk_request(k_ep1_in, buffer));
+}
+
+TEST_F(pal_mock_hcd, every_accepted_transfer_yields_exactly_one_completion)
+{
+    std::array<uint8_t, 8> b{};
+    std::array<uint8_t, 8> c{};
+    std::array<uint8_t, 8> d{};
+    ASSERT_EQ(hcd.inject_connect(1U), error::ok);
+    const std::array<hcd_transfer_handle, 4> handles{
+        submit_ok(bulk_request(k_ep1_in, buffer, 1U, 1U)),
+        submit_ok(bulk_request(k_ep2_out, b, 1U, 1U)),
+        submit_ok(bulk_request(k_ep1_in, c, 2U, 2U)),
+        submit_ok(bulk_request(k_ep2_out, d, 2U, 2U)),
+    };
+    fill_scripted_events(hcd);
+    ASSERT_EQ(hcd.complete_transfer(handles[0], hcd_transfer_status::completed, 8U), error::ok);
+    ASSERT_EQ(hcd.cancel_transfer(handles[1]), error::ok);
+    ASSERT_EQ(hcd.init(), error::ok);
+
+    std::array<size_t, 4> seen{};
+    hcd_event event{};
+    for (size_t i = 0U; i < mock_hcd::k_event_capacity && hcd.poll_event(event); ++i)
+    {
+        for (size_t h = 0U; h < handles.size(); ++h)
+        {
+            const bool match =
+                event.type == hcd_event_type::transfer_complete && event.handle == handles[h];
+            seen[h] += match ? 1U : 0U;
+        }
+    }
+    for (const size_t count : seen)
+    {
+        EXPECT_EQ(count, 1U);
+    }
+}
+
+// ── disconnect cancels by root port (DD-008) ────────────────
+
+TEST_F(pal_mock_hcd, disconnect_cancels_only_that_ports_transfers)
+{
+    std::array<uint8_t, 8> b{};
+    std::array<uint8_t, 8> c{};
+    ASSERT_EQ(hcd.inject_connect(1U), error::ok);
+    ASSERT_EQ(hcd.inject_connect(2U), error::ok);
+    const hcd_transfer_handle p1_a = submit_ok(bulk_request(k_ep1_in, buffer, 3U, 1U));
+    const hcd_transfer_handle p2 = submit_ok(bulk_request(k_ep1_in, b, 4U, 2U));
+    const hcd_transfer_handle p1_b = submit_ok(control_request(k_get_device_descriptor, c, 0U, 1U));
+    hcd.clear_events();
+
+    ASSERT_EQ(hcd.inject_disconnect(1U), error::ok);
+    EXPECT_EQ(hcd.pending_request(p1_a).err(), error::not_found);
+    EXPECT_EQ(hcd.pending_request(p1_b).err(), error::not_found);
+    EXPECT_TRUE(hcd.pending_request(p2).has_value());
+    EXPECT_EQ(hcd.pending_transfer_count(), 1U);
+
+    // Each port-1 transfer completes once as cancelled, then the port reports the detach.
+    hcd_event event{};
+    ASSERT_TRUE(hcd.poll_event(event));
+    EXPECT_EQ(event.type, hcd_event_type::transfer_complete);
+    EXPECT_EQ(event.handle, p1_a);
+    EXPECT_EQ(event.status, hcd_transfer_status::cancelled);
+    EXPECT_EQ(event.actual_length, 0U);
+    ASSERT_TRUE(hcd.poll_event(event));
+    EXPECT_EQ(event.type, hcd_event_type::transfer_complete);
+    EXPECT_EQ(event.handle, p1_b);
+    EXPECT_EQ(event.status, hcd_transfer_status::cancelled);
+    ASSERT_TRUE(hcd.poll_event(event));
+    EXPECT_EQ(event.type, hcd_event_type::port_disconnected);
+    EXPECT_EQ(event.port, 1U);
+    EXPECT_FALSE(hcd.poll_event(event));
+}
+
+TEST_F(pal_mock_hcd, disconnect_with_no_transfers_on_port_only_reports_detach)
+{
+    ASSERT_EQ(hcd.inject_connect(2U), error::ok);
+    const hcd_transfer_handle p1 = submit_ok(bulk_request(k_ep1_in, buffer, 3U, 1U));
+    hcd.clear_events();
+    ASSERT_EQ(hcd.inject_disconnect(2U), error::ok);
+    EXPECT_TRUE(hcd.pending_request(p1).has_value());
+    EXPECT_EQ(hcd.pending_event_count(), 1U);
+}
+
+TEST_F(pal_mock_hcd, disconnect_with_scripted_queue_full_is_queue_full_and_changes_nothing)
+{
+    ASSERT_EQ(hcd.inject_connect(1U), error::ok);
+    const hcd_transfer_handle handle = submit_ok(bulk_request(k_ep1_in, buffer, 3U, 1U));
+    fill_scripted_events(hcd);
+    EXPECT_EQ(hcd.inject_disconnect(1U), error::queue_full);
+    EXPECT_TRUE(hcd.is_port_connected(1U));
+    EXPECT_TRUE(hcd.pending_request(handle).has_value());
+}
+
+TEST_F(pal_mock_hcd, disconnect_uses_reserved_slots_for_cancellations)
+{
+    std::array<uint8_t, 8> b{};
+    ASSERT_EQ(hcd.inject_connect(1U), error::ok);
+    const hcd_transfer_handle a = submit_ok(bulk_request(k_ep1_in, buffer, 3U, 1U));
+    const hcd_transfer_handle c = submit_ok(bulk_request(k_ep2_out, b, 3U, 1U));
+    // Leave exactly one unreserved slot for port_disconnected.
+    for (size_t i = 0U; i + 4U < mock_hcd::k_event_capacity; ++i)
+    {
+        ASSERT_EQ(hcd.inject_overcurrent(2U), error::ok);
+    }
+    ASSERT_EQ(hcd.inject_disconnect(1U), error::ok);
+    EXPECT_EQ(hcd.pending_event_count(), mock_hcd::k_event_capacity);
+    hcd_event event{};
+    size_t cancelled = 0U;
+    for (size_t i = 0U; i < mock_hcd::k_event_capacity && hcd.poll_event(event); ++i)
+    {
+        const bool match = event.type == hcd_event_type::transfer_complete &&
+                           (event.handle == a || event.handle == c) &&
+                           event.status == hcd_transfer_status::cancelled;
+        cancelled += match ? 1U : 0U;
+    }
+    EXPECT_EQ(cancelled, 2U);
+    EXPECT_EQ(event.type, hcd_event_type::port_disconnected);
+}
+
+// ── transactions per microframe (USB-2.0 Table 9-14) ────────
+
+// USB-2.0 §9.6.6, Table 9-14 (printed page 273): high-speed isochronous and interrupt endpoints
+// may use 1..3 transactions per microframe. wMaxPacketSize bits 10..0 are limited to 1-1024 for
+// one, 513-1024 for two, and 683-1024 for three; a fourth (bits 12..11 = 11) is reserved.
+
+TEST_F(pal_mock_hcd, one_transaction_is_accepted_for_every_type_and_speed)
+{
+    submit_ok(periodic_request(transfer_type::interrupt, speed::high, 1024U, 1U, buffer));
+    hcd_transfer_request request =
+        periodic_request(transfer_type::isochronous, speed::full, 1023U, 1U, buffer);
+    request.device_address = 2U;
+    submit_ok(request);
+    request = bulk_request(k_ep1_in, buffer, 3U);
+    request.transactions_per_microframe = 1U;
+    submit_ok(request);
+    submit_ok(control_request(k_get_device_descriptor, buffer, 4U));
+}
+
+TEST_F(pal_mock_hcd, zero_transactions_is_invalid_argument)
+{
+    EXPECT_EQ(hcd.submit_transfer(
+                     periodic_request(transfer_type::interrupt, speed::high, 64U, 0U, buffer))
+                  .err(),
+              error::invalid_argument);
+    hcd_transfer_request request = bulk_request(k_ep1_in, buffer);
+    request.transactions_per_microframe = 0U;
+    EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
+}
+
+TEST_F(pal_mock_hcd, two_transactions_need_513_to_1024_byte_packets)
+{
+    for (const transfer_type type : {transfer_type::interrupt, transfer_type::isochronous})
+    {
+        EXPECT_EQ(hcd.submit_transfer(periodic_request(type, speed::high, 512U, 2U, buffer)).err(),
+                  error::invalid_argument);
+        EXPECT_EQ(hcd.submit_transfer(periodic_request(type, speed::high, 1025U, 2U, buffer)).err(),
+                  error::invalid_argument);
+        const hcd_transfer_handle low =
+            submit_ok(periodic_request(type, speed::high, 513U, 2U, buffer));
+        ASSERT_EQ(hcd.cancel_transfer(low), error::ok);
+        const hcd_transfer_handle high =
+            submit_ok(periodic_request(type, speed::high, 1024U, 2U, buffer));
+        EXPECT_EQ(hcd.pending_request(high).value().transactions_per_microframe, 2U);
+        ASSERT_EQ(hcd.cancel_transfer(high), error::ok);
+        hcd.clear_events();
+    }
+}
+
+TEST_F(pal_mock_hcd, three_transactions_need_683_to_1024_byte_packets)
+{
+    for (const transfer_type type : {transfer_type::interrupt, transfer_type::isochronous})
+    {
+        EXPECT_EQ(hcd.submit_transfer(periodic_request(type, speed::high, 682U, 3U, buffer)).err(),
+                  error::invalid_argument);
+        EXPECT_EQ(hcd.submit_transfer(periodic_request(type, speed::high, 1025U, 3U, buffer)).err(),
+                  error::invalid_argument);
+        const hcd_transfer_handle low =
+            submit_ok(periodic_request(type, speed::high, 683U, 3U, buffer));
+        ASSERT_EQ(hcd.cancel_transfer(low), error::ok);
+        const hcd_transfer_handle high =
+            submit_ok(periodic_request(type, speed::high, 1024U, 3U, buffer));
+        EXPECT_EQ(hcd.pending_request(high).value().transactions_per_microframe, 3U);
+        ASSERT_EQ(hcd.cancel_transfer(high), error::ok);
+        hcd.clear_events();
+    }
+}
+
+TEST_F(pal_mock_hcd, one_high_speed_periodic_transaction_is_limited_to_1024_bytes)
+{
+    EXPECT_EQ(hcd.submit_transfer(
+                     periodic_request(transfer_type::isochronous, speed::high, 1025U, 1U, buffer))
+                  .err(),
+              error::invalid_argument);
+}
+
+TEST_F(pal_mock_hcd, four_transactions_are_reserved)
+{
+    EXPECT_EQ(hcd.submit_transfer(
+                     periodic_request(transfer_type::isochronous, speed::high, 1024U, 4U, buffer))
+                  .err(),
+              error::invalid_argument);
+}
+
+TEST_F(pal_mock_hcd, high_bandwidth_needs_high_speed_periodic)
+{
+    // Full/low-speed periodic endpoints have no bits 12..11 multiplier.
+    for (const speed s : {speed::full, speed::low})
+    {
+        EXPECT_EQ(
+            hcd.submit_transfer(periodic_request(transfer_type::interrupt, s, 1024U, 2U, buffer))
+                .err(),
+            error::invalid_argument);
+    }
+    EXPECT_EQ(hcd.submit_transfer(
+                     periodic_request(transfer_type::isochronous, speed::full, 1023U, 3U, buffer))
+                  .err(),
+              error::invalid_argument);
+    // Bulk and control are never high-bandwidth.
+    hcd_transfer_request request = bulk_request(k_ep1_in, buffer);
+    request.transactions_per_microframe = 2U;
+    EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
+    request = control_request(k_get_device_descriptor, buffer);
+    request.device_speed = speed::high;
+    request.transactions_per_microframe = 3U;
+    EXPECT_EQ(hcd.submit_transfer(request).err(), error::invalid_argument);
+    EXPECT_EQ(hcd.pending_transfer_count(), 0U);
 }
 
 // ── transfer completion scripting ───────────────────────────
@@ -446,15 +753,22 @@ TEST_F(pal_mock_hcd, complete_transfer_rejects_misuse)
     EXPECT_EQ(hcd.pending_transfer_count(), 1U);
 }
 
-TEST_F(pal_mock_hcd, complete_transfer_with_full_queue_keeps_it_pending)
+TEST_F(pal_mock_hcd, complete_transfer_succeeds_with_scripted_queue_full)
 {
     const hcd_transfer_handle handle = submit_ok(bulk_request(k_ep1_in, buffer));
-    for (size_t i = 0U; i < mock_hcd::k_event_capacity; ++i)
-    {
-        ASSERT_EQ(hcd.inject_overcurrent(1U), error::ok);
-    }
-    EXPECT_EQ(hcd.complete_transfer(handle, hcd_transfer_status::completed, 0U), error::queue_full);
-    EXPECT_TRUE(hcd.pending_request(handle).has_value());
+    fill_scripted_events(hcd);
+    EXPECT_EQ(hcd.complete_transfer(handle, hcd_transfer_status::completed, 0U), error::ok);
+    EXPECT_EQ(drain_completions(hcd, handle, hcd_transfer_status::completed), 1U);
+}
+
+TEST_F(pal_mock_hcd, complete_in_transfer_succeeds_with_scripted_queue_full)
+{
+    const hcd_transfer_handle handle = submit_ok(bulk_request(k_ep1_in, buffer));
+    fill_scripted_events(hcd);
+    constexpr std::array<uint8_t, 1> device_data{0x42U};
+    EXPECT_EQ(hcd.complete_in_transfer(handle, device_data), error::ok);
+    EXPECT_EQ(buffer[0], 0x42U);
+    EXPECT_EQ(drain_completions(hcd, handle, hcd_transfer_status::completed), 1U);
 }
 
 TEST_F(pal_mock_hcd, complete_in_transfer_copies_device_data)

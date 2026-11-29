@@ -51,3 +51,10 @@ reserved) and `recipient` as enum names. The accessor functions are `request_dir
 Every submitted transfer, on either controller, ends in exactly one `transfer_complete` event,
 including cancellation, disconnect, and a new SETUP aborting EP0 stages. That event returns
 buffer ownership, so a driver must reserve room for it when it accepts the transfer.
+
+## DD-010: Refusing a transfer when no completion can be reserved
+
+To honour DD-009, a controller reserves an event slot when it accepts a transfer. When none is
+left, the device contract has no dedicated code, so `submit_transfer` returns `busy` (the caller
+retries after polling events). The host contract returns `no_buffer`. Revisit if a real driver
+needs to tell the two cases apart.
