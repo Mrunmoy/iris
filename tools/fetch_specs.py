@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 """Automated, repeatable USB specification acquisition and manifest generator for iris.
 
-Downloads authoritative specifications (PDFs, specification archives, normative
+Downloads specifications from official or archived-official sources (PDFs, specification archives, normative
 attachments, and RFCs) from USB-IF, Intel, Microsoft, T10, IETF, and kernel.org
 into ``references/``, extracts archives, verifies document integrity (rejecting
 HTML error pages or truncated files), computes SHA-256 checksums for all
@@ -25,7 +25,7 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 USER_AGENT = (
@@ -45,6 +45,9 @@ class SpecDefinition:
     source_url: str
     filename: str
     expected_format: str  # "pdf", "zip", "docx", "text"
+    metadata_source: str
+    provenance: Literal["official", "archived-official", "third-party-mirror"]
+    acquisition_status: str = "downloaded_and_verified"
     primary_extracted_relpath: str = ""
     superseded_versions: tuple[str, ...] = ()
     amendments_and_errata: tuple[str, ...] = ()
@@ -65,7 +68,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-1.1",
         title="Universal Serial Bus Specification (including USB 1.1 Cable & Connector ECN)",
         revision="Revision 1.1",
-        publication_date="1998-09-23",
+        publication_date="September 23, 1998",
+        metadata_source="cover p1",
+        provenance="archived-official",
         organization="USB-IF (Compaq, Intel, Microsoft, NEC)",
         category="Core Specification",
         phase="initial_usb2",
@@ -77,7 +82,6 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         amendments_and_errata=("USBCableECN_final.pdf",),
         related_specifications=("USB-2.0", "USB-HC-UHCI-1.1", "USB-HC-OHCI-1.0A"),
         applicable_components=("core", "link", "transfers", "ch9", "hub", "host", "device"),
-        fallback_urls=("http://esd.cs.ucr.edu/webres/usb11.pdf",),
     ),
     SpecDefinition(
         spec_id="USB-2.0",
@@ -86,8 +90,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(Core Spec, Chapter 9 Device Framework, Chapter 11 Hub, Errata, "
             "ECNs, Link Power Management, IAD, and OTG & Embedded Host Supplement)"
         ),
-        revision="Revision 2.0 (Bundle 2025-06-03)",
-        publication_date="2000-04-27 (ECNs through 2025-06-03)",
+        revision="Revision 2.0",
+        publication_date="April 27, 2000",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Core Specification & ECNs",
         phase="initial_usb2",
@@ -137,9 +143,11 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     ),
     SpecDefinition(
         spec_id="USB-OTG-2.0-AMEND",
-        title="On-The-Go and Embedded Host Supplement to the USB Revision 2.0 Specification",
-        revision="Revision 2.0",
-        publication_date="2009-05-08",
+        title="On-The-Go Supplement to the USB 2.0 Specification Adopters Agreement Amendment Letter",
+        revision="not stated in document",
+        publication_date="May 26, 2009",
+        metadata_source="letter p1 (supplement revision is not a letter revision)",
+        provenance="official",
         organization="USB-IF",
         category="OTG & Embedded Host",
         phase="initial_usb2",
@@ -158,7 +166,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-IAD-CLASS-1.0",
         title="Interface Association Descriptor Device Class Code and Use Model",
         revision="Revision 1.0",
-        publication_date="2003-07-23",
+        publication_date="July 23, 2003",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Composite Devices & IAD",
         phase="initial_usb2",
@@ -173,8 +183,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CRC-WP",
         title="Cyclic Redundancy Checks in USB",
-        revision="1.0",
-        publication_date="1999-01-01",
+        revision="Draft",
+        publication_date="not stated in document",
+        metadata_source="header p1; full document has no date",
+        provenance="official",
         organization="USB-IF",
         category="Core Protocol & Framing",
         phase="initial_usb2",
@@ -190,8 +202,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-EHCI-1.0",
         title="Enhanced Host Controller Interface Specification for Universal Serial Bus",
-        revision="Revision 1.0",
-        publication_date="2002-03-12",
+        revision="1.0",
+        publication_date="March 12, 2002",
+        metadata_source="cover p1",
+        provenance="official",
         organization="Intel Corporation",
         category="Host Controller",
         phase="initial_usb2",
@@ -206,8 +220,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-EHCI-1.1-ADD",
         title="Enhanced Host Controller Interface (EHCI) v1.1 Addendum",
-        revision="Revision 1.1 Addendum",
-        publication_date="2007-08-01",
+        revision="EHCI v1.1 Addendum",
+        publication_date="August 2008",
+        metadata_source="cover p1",
+        provenance="official",
         organization="Intel Corporation",
         category="Host Controller",
         phase="initial_usb2",
@@ -220,8 +236,11 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-OHCI-1.0A",
         title="Open Host Controller Interface Specification for USB",
-        revision="Release 1.0a",
-        publication_date="1999-09-14",
+        revision="Release: 1.0a",
+        publication_date="09/14/99 2:33 PM",
+        metadata_source="cover p1",
+        provenance="third-party-mirror",
+        acquisition_status="unavailable_from_official_source",
         organization="Compaq, Microsoft, National Semiconductor",
         category="Host Controller",
         phase="initial_usb2",
@@ -235,8 +254,11 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-UHCI-1.1",
         title="Universal Host Controller Interface (UHCI) Design Guide",
-        revision="Revision 1.1 (Order No. 297650-002)",
-        publication_date="1996-03-01",
+        revision="REVISION 1.1",
+        publication_date="March 1996",
+        metadata_source="cover p1",
+        provenance="third-party-mirror",
+        acquisition_status="unavailable_from_official_source",
         organization="Intel Corporation",
         category="Host Controller",
         phase="initial_usb2",
@@ -251,7 +273,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-PHY-UTMI-1.05",
         title="USB 2.0 Transceiver Macrocell Interface (UTMI) Specification",
         revision="Version 1.05",
-        publication_date="2001-03-29",
+        publication_date="3/29/2001",
+        metadata_source="cover p1",
+        provenance="official",
         organization="Intel Corporation",
         category="Transceiver & PHY Interface",
         phase="initial_usb2",
@@ -266,7 +290,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-PHY-ULPI-1.1",
         title="UTMI+ Low Pin Interface (ULPI) Specification",
         revision="Revision 1.1",
-        publication_date="2004-10-20",
+        publication_date="October 20, 2004",
+        metadata_source="cover p1",
+        provenance="third-party-mirror",
+        acquisition_status="unavailable_from_official_source",
         organization="ULPI Working Group (ARC, Conexant, Mentor, Philips, SMSC, TransDimension)",
         category="Transceiver & PHY Interface",
         phase="initial_usb2",
@@ -279,9 +306,11 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     ),
     SpecDefinition(
         spec_id="USB-HOST-USBDI-1.0",
-        title="Universal Serial Bus Driver Interface (USBDI) Specification",
+        title="Open Universal Serial Bus Driver Interface (OpenUSBDI) Specification",
         revision="Revision 1.0",
-        publication_date="1997-11-14",
+        publication_date="July 17, 2000",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF (Intel, Microsoft)",
         category="Host Software Architecture",
         phase="initial_usb2",
@@ -298,7 +327,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-OVERVIEW-1.4",
         title="Universal Serial Bus Mass Storage Class Specification Overview",
         revision="Revision 1.4",
-        publication_date="2010-02-19",
+        publication_date="February 19, 2010",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -313,7 +344,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-BOT-1.0",
         title="Universal Serial Bus Mass Storage Class Bulk-Only Transport (BOT)",
         revision="Revision 1.0",
-        publication_date="1999-09-30",
+        publication_date="September 31, 1999",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -328,7 +361,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-UASP-1.0",
         title="Universal Serial Bus Mass Storage Class — USB Attached SCSI Protocol (UASP)",
         revision="Revision 1.0",
-        publication_date="2009-06-24",
+        publication_date="June 24, 2009",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -351,7 +386,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-UASP-BOOT-1.0",
         title="Universal Serial Bus Mass Storage Class — USB Attached SCSI Protocol (UASP) Bootability Specification",
         revision="Revision 1.0",
-        publication_date="2013-03-13",
+        publication_date="March 04, 2013",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -366,7 +403,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-BOOT-1.0",
         title="Universal Serial Bus Mass Storage Class Bootability Specification",
         revision="Revision 1.0",
-        publication_date="2004-10-25",
+        publication_date="October 25, 2004",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -380,7 +419,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-CBI-1.1",
         title="Universal Serial Bus Mass Storage Class Control/Bulk/Interrupt (CBI) Transport",
         revision="Revision 1.1",
-        publication_date="2003-06-23",
+        publication_date="June 23, 2003",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -395,7 +436,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MSC-UFI-1.0",
         title="Universal Serial Bus Mass Storage Class UFI Command Specification",
         revision="Revision 1.0",
-        publication_date="1998-12-14",
+        publication_date="December 14, 1998",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Mass Storage Class (MSC)",
         phase="initial_usb2",
@@ -408,8 +451,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="T10-SCSI-OPCODES",
         title="SCSI Operation Codes — Numeric Sorted Listing (SPC / SBC Normative Opcode Table)",
-        revision="Current T10 Assignment Registry",
-        publication_date="2015-05-26",
+        revision="not stated in document",
+        publication_date="5/26/15",
+        metadata_source="text header lines 1-5",
+        provenance="official",
         organization="INCITS Technical Committee T10",
         category="SCSI Commands (SPC / SBC)",
         phase="initial_usb2",
@@ -422,8 +467,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="T10-SCSI-ASC",
         title="SCSI Additional Sense Code (ASC/ASCQ) Assignments — Numeric Sorted Listing",
-        revision="Current T10 Assignment Registry",
-        publication_date="2025-11-01",
+        revision="not stated in document",
+        publication_date="Thu Nov 28 2024 at 17:41",
+        metadata_source="text header lines 1-5",
+        provenance="official",
         organization="INCITS Technical Committee T10",
         category="SCSI Commands (SPC / SBC)",
         phase="initial_usb2",
@@ -443,8 +490,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(CDC 1.2 Core with Errata & ECN through Apr 3, 2025, PSTN/ACM 1.2, "
             "ECM 1.2, ATM 1.2, ISDN 1.2, and WMC 1.1)"
         ),
-        revision="Revision 1.2 (ECN through 2025-04-03)",
-        publication_date="2010-11-03 (consolidated 2025-04-03)",
+        revision="Revision 1.2 with Errata and ECN through April 3, 2025",
+        publication_date="April 3, 2025",
+        metadata_source="cover p1 (consolidation cutoff)",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -471,8 +520,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CDC-1.2-ERRATA-2012",
         title="Errata for USB Class Definitions for Communications Devices (CDC 1.2 and WMC 1.1)",
-        revision="Revision 1.2 Errata (2012-08-02)",
-        publication_date="2012-08-02",
+        revision="Revision 1.2",
+        publication_date="December 6, 2012",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -486,8 +537,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CDC-NCM-1.0",
         title="Universal Serial Bus Communications Class Subclass Specification for Network Control Model Devices",
-        revision="Revision 1.0 (with Errata 1)",
-        publication_date="2010-11-24",
+        revision="Revision 1.0 (Errata 1)",
+        publication_date="November 24, 2010",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -503,7 +556,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CDC-NCM-1.1",
         title="Universal Serial Bus Communications Class Subclass Specification for Network Control Model Devices (with mDNS/TCPKA Supplement)",
         revision="Revision 1.1",
-        publication_date="2026-02-05",
+        publication_date="February 5, 2026",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -520,7 +575,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CDC-EEM-1.0",
         title="Universal Serial Bus Communications Class Subclass Specification for Ethernet Emulation Model Devices",
         revision="Revision 1.0",
-        publication_date="2005-02-02",
+        publication_date="February 2, 2005",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -533,8 +590,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CDC-MBIM-1.0",
         title="Universal Serial Bus Communications Class Subclass Specification for Mobile Broadband Interface Model",
-        revision="Revision 1.0 Errata 1",
-        publication_date="2013-07-30",
+        revision="Revision 1.0 Errata-1",
+        publication_date="May 1, 2013",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Communications Device Class (CDC)",
         phase="initial_usb2",
@@ -549,8 +608,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="MS-RNDIS",
         title="[MS-RNDIS]: Remote Network Driver Interface Specification (RNDIS) Protocol",
-        revision="Revision 7.0",
-        publication_date="2021-06-25",
+        revision="5.0",
+        publication_date="Thursday, May 1, 2014",
+        metadata_source="revision summary p3; release footer p1 (history lists 05/15/2014)",
+        provenance="official",
         organization="Microsoft Corporation",
         category="RNDIS Networking",
         phase="initial_usb2",
@@ -567,7 +628,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-HID-1.11",
         title="Device Class Definition for Human Interface Devices (HID)",
         revision="Version 1.11",
-        publication_date="2001-06-27",
+        publication_date="5/27/01",
+        metadata_source="cover p1 (footer also states 6/27/01)",
+        provenance="official",
         organization="USB-IF",
         category="Human Interface Device (HID)",
         phase="initial_usb2",
@@ -582,7 +645,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-HUT-1.7",
         title="HID Usage Tables for Universal Serial Bus (HUT)",
         revision="Version 1.7",
-        publication_date="2026-01-01",
+        publication_date="January 26, 2026",
+        metadata_source="cover p1; revision history p4",
+        provenance="official",
         organization="USB-IF",
         category="Human Interface Device (HID)",
         phase="initial_usb2",
@@ -606,7 +671,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-HUT-1.5",
         title="HID Usage Tables for Universal Serial Bus (HUT) — Baseline v1.5 Snapshot",
         revision="Version 1.5",
-        publication_date="2023-10-20",
+        publication_date="January 26, 2024",
+        metadata_source="cover p1; revision history p4",
+        provenance="official",
         organization="USB-IF",
         category="Human Interface Device (HID)",
         phase="initial_usb2",
@@ -620,8 +687,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HID-PID-1.01",
         title="Device Class Definition for Physical Interface Devices (PID)",
-        revision="Version 1.01",
-        publication_date="1999-09-08",
+        revision="Version 1.0",
+        publication_date="9/8/99",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Human Interface Device (HID)",
         phase="initial_usb2",
@@ -641,8 +710,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(UVC 1.1 Core, Transport, Uncompressed, MJPEG, Frame-Based, "
             "Stream-Based, DV, MPEG-2 TS, and H.264 Payload Specifications)"
         ),
-        revision="Revision 1.1 (with H.264 1.0 & Errata 2011-09-07)",
-        publication_date="2005-06-01 (Errata 2011-08-09)",
+        revision="Revision 1.1",
+        publication_date="June 1, 2005",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Video Class (UVC)",
         phase="initial_usb2",
@@ -663,7 +734,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "Stream-Based, DV, MPEG-2 TS, H.264, and VP8 Payload Specifications)"
         ),
         revision="Revision 1.5",
-        publication_date="2012-08-09",
+        publication_date="August 9, 2012",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Video Class (UVC)",
         phase="initial_usb2",
@@ -682,7 +755,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-UAC-1.0",
         title="Universal Serial Bus Device Class Definition for Audio Devices",
         revision="Release 1.0",
-        publication_date="1998-03-18",
+        publication_date="March 18, 1998",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC)",
         phase="initial_usb2",
@@ -696,7 +771,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-UAC-1.0-FRMTS",
         title="Universal Serial Bus Device Class Definition for Audio Data Formats",
         revision="Release 1.0",
-        publication_date="1998-03-18",
+        publication_date="March 18, 1998",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC)",
         phase="initial_usb2",
@@ -710,7 +787,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-UAC-1.0-TERMT",
         title="Universal Serial Bus Device Class Definition for Terminal Types",
         revision="Release 1.0",
-        publication_date="1998-03-18",
+        publication_date="March 18, 1998",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC)",
         phase="initial_usb2",
@@ -727,7 +806,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(Audio 2.0 Core, Audio Data Formats 2.0, and Terminal Types 2.0)"
         ),
         revision="Release 2.0",
-        publication_date="2006-05-31",
+        publication_date="May 31, 2006",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC)",
         phase="initial_usb2",
@@ -742,8 +823,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-UAC-2.0-CONSOLIDATED-2026",
         title="Universal Serial Bus Device Class Definition for Audio Devices Release 2.0 with Errata and ECN through September 14, 2026",
-        revision="Release 2.0 (Errata & ECN through 2026-09-14)",
-        publication_date="2026-09-14",
+        revision="Release 2.0 with Errata and ECN through September 14, 2026",
+        publication_date="September 2026",
+        metadata_source="cover p1 (cutoff September 14, 2026)",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC)",
         phase="initial_usb2",
@@ -758,7 +841,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MIDI-1.0",
         title="Universal Serial Bus Device Class Definition for MIDI Devices",
         revision="Release 1.0",
-        publication_date="1999-11-01",
+        publication_date="Nov 1, 1999",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC) / MIDI",
         phase="initial_usb2",
@@ -772,7 +857,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MIDI-2.0",
         title="Universal Serial Bus Device Class Definition for MIDI Devices",
         revision="Release 2.0",
-        publication_date="2020-06-09",
+        publication_date="May 5, 2020",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Audio Class (UAC) / MIDI",
         phase="initial_usb2",
@@ -789,7 +876,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-DFU-1.1",
         title="Universal Serial Bus Device Class Specification for Device Firmware Upgrade",
         revision="Version 1.1",
-        publication_date="2004-08-05",
+        publication_date="Aug 5, 2004",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Device Firmware Upgrade (DFU)",
         phase="initial_usb2",
@@ -806,8 +895,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="LINUX-USBIP",
         title="USB/IP Protocol Specification",
-        revision="Linux Kernel Documentation (1.1.1 protocol version)",
-        publication_date="2026-01-01",
+        revision="not stated in document",
+        publication_date="not stated in document",
+        metadata_source="RST header; no document revision/date (wire version is separate)",
+        provenance="official",
         organization="Linux Kernel Organization (kernel.org)",
         category="USB/IP & Tunneling",
         phase="initial_usb2",
@@ -824,8 +915,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-MAUSB-1.0A",
         title="Media Agnostic USB (MA-USB) Specification",
-        revision="Revision 1.0a",
-        publication_date="2015-07-29",
+        revision="Release 1.0a",
+        publication_date="July 29, 2015",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="USB/IP & Tunneling",
         phase="initial_usb2",
@@ -847,8 +940,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(USBCV Chapter 9, MSC 1.1a, UASP 0.9b, UVC 1.1 & 1.5, UAC 3.0 1.10, "
             "USB 3.2 CV 1.22, USB 3.2 Hub 1.21, xHCI 1.21, Billboard 1.1, Type-C Bridge 1.02)"
         ),
-        revision="November 2026 Release",
-        publication_date="2026-11-01",
+        revision="Revision 1.42",
+        publication_date="June 19, 2019",
+        metadata_source="cover p1 (running header also states 7/10/2019)",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -872,7 +967,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CTS-TEST-PROC-1.3",
         title="USB-IF Compliance Program Test Procedure",
         revision="Revision 1.3",
-        publication_date="2005-06-14",
+        publication_date="February 2004",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -885,8 +982,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-2.0-MATRIX",
         title="USB 2.0 Compliance Test Matrix",
-        revision="1.0",
-        publication_date="2019-05-01",
+        revision="not stated in document",
+        publication_date="not stated in document",
+        metadata_source="entire document p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -900,7 +999,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CTS-2.0-ELEC-1.08",
         title="USB 2.0 Electrical Compliance Test Specification",
         revision="Version 1.08",
-        publication_date="2023-07-01",
+        publication_date="April 2026",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -913,8 +1014,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-EHSET-1.01",
         title="Embedded High-Speed Host Electrical Test Procedure",
-        revision="Version 1.01",
-        publication_date="2010-07-23",
+        revision="Revision 1.01",
+        publication_date="May 5, 2006",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -927,8 +1030,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-OTGEH-1.2",
         title="USB On-The-Go and Embedded Host Compliance Plan for the USB 2.0 Specification",
-        revision="Revision 1.2",
-        publication_date="2012-06-14",
+        revision="Version 1.2",
+        publication_date="July 27, 2012",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -941,8 +1046,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-TARGETED-HOST-1.0",
         title="Targeted Host Compliance Test Specification",
-        revision="Version 1.00",
-        publication_date="2020-05-01",
+        revision="1.00",
+        publication_date="Feb 27, 2019",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -956,7 +1063,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CTS-MBIM-1.0",
         title="Universal Serial Bus Communications Class MBIM Compliance Test Specification",
         revision="Revision 1.0",
-        publication_date="2014-05-20",
+        publication_date="February 7, 2013",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Compliance & Interoperability Testing",
         phase="initial_usb2",
@@ -972,8 +1081,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="RFC-2119",
         title="Key words for use in RFCs to Indicate Requirement Levels",
-        revision="BCP 14 / RFC 2119",
-        publication_date="1997-03-01",
+        revision="Request for Comments: 2119",
+        publication_date="March 1997",
+        metadata_source="text header p1",
+        provenance="official",
         organization="IETF",
         category="Normative Requirement Keywords",
         phase="initial_usb2",
@@ -988,8 +1099,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="RFC-8174",
         title="Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words",
-        revision="BCP 14 / RFC 8174",
-        publication_date="2017-05-01",
+        revision="Request for Comments: 8174",
+        publication_date="May 2017",
+        metadata_source="text header p1",
+        provenance="official",
         organization="IETF",
         category="Normative Requirement Keywords",
         phase="initial_usb2",
@@ -1003,8 +1116,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="MS-OS-2.0-DESC",
         title="Microsoft OS 2.0 Descriptors Specification",
-        revision="Release 1.0 (July 2018)",
-        publication_date="2018-07-01",
+        revision="1",
+        publication_date="July, 2018",
+        metadata_source="docProps/core.xml cp:revision (package revision); document header (date)",
+        provenance="official",
         organization="Microsoft Corporation",
         category="Vendor & Platform Descriptors",
         phase="initial_usb2",
@@ -1018,8 +1133,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-BC-1.2",
         title="Battery Charging Specification (including Errata)",
-        revision="Revision 1.2 (with Errata through 2012-03-15)",
-        publication_date="2010-12-07 (Errata 2012-03-15)",
+        revision="Revision 1.2",
+        publication_date="March 15, 2012",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Power & Battery Charging",
         phase="initial_usb2",
@@ -1035,7 +1152,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-PRINTER-1.1",
         title="Universal Serial Bus Device Class Definition for Printing Devices",
         revision="Version 1.1",
-        publication_date="2000-01-01",
+        publication_date="January 2000",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Companion Device Classes",
         phase="initial_usb2",
@@ -1050,7 +1169,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-CCID-1.1",
         title="Specification for Integrated Circuit(s) Cards Interface Devices (CCID)",
         revision="Revision 1.1",
-        publication_date="2005-04-22",
+        publication_date="April 22rd, 2005",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Companion Device Classes",
         phase="initial_usb2",
@@ -1065,7 +1186,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-TMC-1.0",
         title="Universal Serial Bus Test and Measurement Class Specification (USBTMC) & USB488 Subclass",
         revision="Revision 1.0",
-        publication_date="2003-04-14",
+        publication_date="April 14, 2003",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Companion Device Classes",
         phase="initial_usb2",
@@ -1080,7 +1203,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-MTP-1.1",
         title="Universal Serial Bus Media Transfer Protocol (MTP) Specification",
         revision="Revision 1.1",
-        publication_date="2011-04-06",
+        publication_date="April 6th, 2011",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Companion Device Classes",
         phase="initial_usb2",
@@ -1096,7 +1221,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-DEBUG-1.0",
         title="Universal Serial Bus Debug Class Specification",
         revision="Revision 1.0",
-        publication_date="2010-09-09",
+        publication_date="July 14, 2015",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Companion Device Classes",
         phase="initial_usb2",
@@ -1113,8 +1240,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-3.2",
         title="Universal Serial Bus 3.2 Specification (Revision 1.1 with ECNs)",
-        revision="Revision 1.1 (June 2022 Bundle)",
-        publication_date="2022-06-01",
+        revision="Revision 1.1",
+        publication_date="June 2022",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Core Architecture (USB 3.x)",
         phase="future_expansion",
@@ -1134,7 +1263,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-OTG-EH-3.0",
         title="On-The-Go and Embedded Host Supplement to the USB Revision 3.0 Specification",
         revision="Revision 1.1",
-        publication_date="2012-05-10",
+        publication_date="May 10, 2012",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Core Architecture (USB 3.x)",
         phase="future_expansion",
@@ -1147,8 +1278,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-EUSB2-1.2",
         title="Embedded USB2 (eUSB2) Physical Layer Supplement to the USB Revision 2.0 Specification (with V2.0 Supplement)",
-        revision="Revision 1.2 / 2.0",
-        publication_date="2024-09-27",
+        revision="Revision 1.2",
+        publication_date="15 November 2021",
+        metadata_source="cover p1; revision history p10",
+        provenance="official",
         organization="USB-IF",
         category="Future PHY Architecture (eUSB2)",
         phase="future_expansion",
@@ -1162,8 +1295,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-XHCI-1.2B",
         title="eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Requirements Specification",
-        revision="Revision 1.2b (Intel Document 625472)",
-        publication_date="2019-05-01",
+        revision="Revision 1.2b",
+        publication_date="April 2023",
+        metadata_source="cover p1",
+        provenance="official",
         organization="Intel Corporation",
         category="Future Host Controller (xHCI)",
         phase="future_expansion",
@@ -1177,8 +1312,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-HC-XHCI-2.0",
         title="eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Requirements Specification",
-        revision="Revision 2.0 (Intel Document 868296)",
-        publication_date="2025-12-01",
+        revision="Revision 2.0",
+        publication_date="October 2025",
+        metadata_source="cover p1",
+        provenance="official",
         organization="Intel Corporation",
         category="Future Host Controller (xHCI)",
         phase="future_expansion",
@@ -1193,7 +1330,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-TYPEC-2.5",
         title="USB Type-C Cable and Connector Specification",
         revision="Release 2.5",
-        publication_date="2026-03-01",
+        publication_date="March 2026",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB Type-C)",
         phase="future_expansion",
@@ -1209,7 +1348,9 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
         spec_id="USB-TCPCI-2.0-1.3",
         title="Universal Serial Bus Type-C Port Controller Interface Specification",
         revision="Revision 2.0, Version 1.3",
-        publication_date="2022-03-01",
+        publication_date="January 2022",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB Type-C)",
         phase="future_expansion",
@@ -1222,8 +1363,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-UCSI-3.2",
         title="USB Type-C Connector System Software Interface (UCSI) Specification",
-        revision="Revision 3.2",
-        publication_date="2026-01-01",
+        revision="Revision 3.2 RC1",
+        publication_date="09/22/2026",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB Type-C)",
         phase="future_expansion",
@@ -1237,8 +1380,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-PD-3.3",
         title="Universal Serial Bus Power Delivery Specification (Revision 3.3 v1.0, Companion R2.0 v1.3, R3.2 v1.2, and ECNs)",
-        revision="Revision 3.3, Version 1.0",
-        publication_date="2026-10-16",
+        revision="Release 3.3, Version 1.0",
+        publication_date="October 16, 2026",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB Power Delivery)",
         phase="future_expansion",
@@ -1257,8 +1402,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
             "(Core Spec, Connection Manager Guide 2.0, Inter-Domain Service 2.0, "
             "DROM, DVSEC 1.0, Retimer 2.0, and V1/V2 ECNs)"
         ),
-        revision="Version 2.0 (November 2025 Bundle)",
-        publication_date="2025-11-01",
+        revision="Version 2.0",
+        publication_date="November 2025",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB4)",
         phase="future_expansion",
@@ -1273,8 +1420,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-UAC-3.0",
         title="Universal Serial Bus Device Class Definition for Audio Devices Release 3.0 (with Errata & Basic Audio Device 3.0)",
-        revision="Release 3.0 (with Errata)",
-        publication_date="2016-09-22 (Errata 2017-05-15)",
+        revision="Release 3.0-Errata",
+        publication_date="April 05, 2019",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Audio Class (UAC 3.0 / 4.0)",
         phase="future_expansion",
@@ -1288,8 +1437,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-UAC-4.0",
         title="Universal Serial Bus Device Class Definition for Audio Devices Release 4.0 with Errata and ECN through October 9, 2026",
-        revision="Release 4.0 (ECN through 2026-10-09)",
-        publication_date="2026-10-09",
+        revision="Release 4.0 with Errata and ECN through October 9, 2026",
+        publication_date="April 2023",
+        metadata_source="cover p1 (cutoff October 9, 2026)",
+        provenance="official",
         organization="USB-IF",
         category="Future Audio Class (UAC 3.0 / 4.0)",
         phase="future_expansion",
@@ -1303,8 +1454,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-BILLBOARD-1.2.2",
         title="Universal Serial Bus Device Class Definition for Billboard Devices",
-        revision="Release 1.2.2",
-        publication_date="2021-02-09",
+        revision="Revision 1.2.2",
+        publication_date="January 29, 2021",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Architecture (USB Type-C / Alt Mode)",
         phase="future_expansion",
@@ -1318,8 +1471,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-3.2-INTEROP-1.04",
         title="USB 3.2 Interoperability Testing with USB Type-C",
-        revision="Version 1.04",
-        publication_date="2020-02-01",
+        revision="Revision 1.04",
+        publication_date="June 2025",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Compliance & Interoperability",
         phase="future_expansion",
@@ -1332,8 +1487,10 @@ SPECIFICATIONS: tuple[SpecDefinition, ...] = (
     SpecDefinition(
         spec_id="USB-CTS-XHCI-BACKCOMPAT-1.7",
         title="xHCI Backwards Compatibility Interoperability Testing Procedure",
-        revision="Version 1.7",
-        publication_date="2016-05-01",
+        revision="Revision 1.7",
+        publication_date="June 2016",
+        metadata_source="cover p1",
+        provenance="official",
         organization="USB-IF",
         category="Future Compliance & Interoperability",
         phase="future_expansion",
@@ -1641,13 +1798,21 @@ def verify_file_integrity(path: Path, expected_format: str) -> None:
             raise RuntimeError(f"Unexpected HTML in text specification {path}")
 
 
-def download_url(url: str, dest: Path, expected_format: str, force: bool = False, timeout: int = 90) -> bool:
+def download_url(
+    url: str, dest: Path, expected_format: str, force: bool = False,
+    timeout: int = 90, offline: bool = False,
+) -> bool:
     if dest.exists() and dest.stat().st_size > 0 and not force:
         try:
             verify_file_integrity(dest, expected_format)
             return False
         except Exception:
+            if offline:
+                raise
             dest.unlink(missing_ok=True)
+
+    if offline:
+        raise RuntimeError(f"Cached file unavailable in offline mode: {dest}")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {
@@ -1683,10 +1848,14 @@ def fetch_and_extract_spec(
     archives_dir: Path,
     specs_dir: Path,
     force: bool,
+    offline: bool = False,
 ) -> dict[str, Any]:
+    if spec.acquisition_status == "unavailable_from_official_source":
+        raise ValueError(f"Acquisition prohibited for {spec.spec_id}")
     cat_slug = CATEGORY_DIR_MAP.get(spec.category, "misc")
     cat_dir = specs_dir / cat_slug
-    cat_dir.mkdir(parents=True, exist_ok=True)
+    if not offline:
+        cat_dir.mkdir(parents=True, exist_ok=True)
 
     if spec.expected_format == "zip":
         download_dest = archives_dir / spec.filename
@@ -1703,7 +1872,7 @@ def fetch_and_extract_spec(
         try:
             cand_fmt = "pdf" if candidate_url.endswith(".pdf") else spec.expected_format
             cand_dest = (cat_dir / Path(candidate_url).name) if cand_fmt != spec.expected_format else download_dest
-            downloaded_now = download_url(candidate_url, cand_dest, cand_fmt, force=force)
+            downloaded_now = download_url(candidate_url, cand_dest, cand_fmt, force=force, offline=offline)
             download_dest = cand_dest
             actual_format = cand_fmt
             used_url = candidate_url
@@ -1724,16 +1893,19 @@ def fetch_and_extract_spec(
     if actual_format == "zip":
         archive_relpath = download_dest.relative_to(repo_root).as_posix()
         extract_root = cat_dir / spec.spec_id.lower().replace(".", "_")
-        extract_root.mkdir(parents=True, exist_ok=True)
+        if not offline:
+            extract_root.mkdir(parents=True, exist_ok=True)
 
         with zipfile.ZipFile(download_dest) as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
-                target_path = (extract_root / member.filename).resolve()
-                if not str(target_path).startswith(str(extract_root.resolve())):
+                target_path = extract_root / member.filename
+                if not target_path.resolve().is_relative_to(extract_root.resolve()):
                     raise RuntimeError(f"Unsafe zip path in {download_dest}: {member.filename}")
                 if not target_path.exists() or force or downloaded_now:
+                    if offline:
+                        raise RuntimeError(f"Cached archive member unavailable: {target_path}")
                     target_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member) as src, target_path.open("wb") as dst:
                         while True:
@@ -1771,6 +1943,8 @@ def fetch_and_extract_spec(
         "title": spec.title,
         "revision": spec.revision,
         "publication_date": spec.publication_date,
+        "metadata_source": spec.metadata_source,
+        "provenance": spec.provenance,
         "organization": spec.organization,
         "category": spec.category,
         "phase": spec.phase,
@@ -1787,7 +1961,7 @@ def fetch_and_extract_spec(
         "amendments_and_errata": list(spec.amendments_and_errata),
         "related_specifications": list(spec.related_specifications),
         "applicable_components": list(spec.applicable_components),
-        "acquisition_status": "downloaded_and_verified",
+        "acquisition_status": spec.acquisition_status,
         "redistribution_restrictions": spec.redistribution_restrictions,
         "downloaded_now": downloaded_now,
     }
@@ -1796,6 +1970,8 @@ def fetch_and_extract_spec(
 def render_markdown_manifest(
     records: list[dict[str, Any]],
     generated_at: str,
+    unavailable: list[dict[str, Any]],
+    manifest_location: str = "references/manifest.json",
 ) -> str:
     initial_specs = [r for r in records if r["phase"] == "initial_usb2"]
     future_specs = [r for r in records if r["phase"] == "future_expansion"]
@@ -1805,17 +1981,17 @@ def render_markdown_manifest(
     )
 
     lines: list[str] = [
-        "# Iris Authoritative USB Specification Manifest",
+        "# Iris USB Specification Manifest",
         "",
         f"Generated: `{generated_at}` by `tools/fetch_specs.py`.",
         "",
-        "All specification documents, archives, errata, Engineering Change Notices (ECNs), and compliance test specifications are fetched directly from authoritative standards organizations (USB-IF, Intel, Microsoft, T10, IETF, and kernel.org), verified for structural integrity, extracted locally under `references/`, and indexed with SHA-256 checksums in `references/manifest.json`.",
+        "Accepted documents use official sources, except USB-1.1, which uses an archived capture of the official USB-IF URL. Provenance describes the recorded acquisition URL, not independent authentication of cached bytes. Third-party mirrors are excluded from acquisition and listed separately. Structural checks and SHA-256 checksums do not establish provenance. Revision and publication-date text describe the primary local document, not the archive release date.",
         "",
         "> **Redistribution Notice:** Downloaded specification PDFs and archives in `references/` are subject to USB-IF, Intel, Microsoft, and T10 copyright and adopter agreement terms. They are excluded from Git tracking via `.gitignore` and kept strictly for local specification-driven development and verification.",
         "",
         "## Corpus Summary",
         "",
-        f"- **Authoritative specification packages downloaded & verified:** **{len(records)}**",
+        f"- **Accepted specification packages structurally verified:** **{len(records)}**",
         f"  - **Tier 1 — Initial USB 2.0 Implementation Corpus:** **{len(initial_specs)}** specification packages",
         f"  - **Tier 2 — Future Architectural Consideration Corpus (USB 3.x / xHCI / Type-C / PD / USB4 / UAC 3.0 & 4.0):** **{len(future_specs)}** specification packages",
         f"- **Total verified local specification files (including extracted ECNs, errata, and subclass PDFs):** **{total_extracted}**",
@@ -1825,8 +2001,8 @@ def render_markdown_manifest(
         "",
         "## 1. Tier 1 — Specifications Required for Initial USB 2.0 Implementation",
         "",
-        "| Spec ID | Category | Title | Revision | Pub Date | Org | Components | Status | Primary Local Path |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Spec ID | Category | Title | Revision | Pub Date | Provenance | Metadata source | Org | Components | Status | Primary Local Path |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
 
     for r in initial_specs:
@@ -1834,7 +2010,7 @@ def render_markdown_manifest(
         comps = ", ".join(f"`{c}`" for c in r["applicable_components"])
         lines.append(
             f"| `{r['spec_id']}` | {r['category']} | {title} | {r['revision']} "
-            f"| {r['publication_date']} | {r['organization']} | {comps} "
+            f"| {r['publication_date']} | {r['provenance']} | {r['metadata_source']} | {r['organization']} | {comps} "
             f"| `{r['acquisition_status']}` | `{r['local_path']}` |"
         )
 
@@ -1845,8 +2021,8 @@ def render_markdown_manifest(
             "",
             "These specifications govern SuperSpeed USB 3.x, xHCI, eUSB2, USB Type-C, USB Power Delivery, USB4, and UAC 3.0/4.0 so that Iris's core abstractions, descriptor parsers, PAL/HAL boundaries, and request/transfer lifecycles remain forward-compatible without architectural rework.",
             "",
-            "| Spec ID | Category | Title | Revision | Pub Date | Org | Components | Status | Primary Local Path |",
-            "|---|---|---|---|---|---|---|---|---|",
+            "| Spec ID | Category | Title | Revision | Pub Date | Provenance | Metadata source | Org | Components | Status | Primary Local Path |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
@@ -1855,7 +2031,7 @@ def render_markdown_manifest(
         comps = ", ".join(f"`{c}`" for c in r["applicable_components"])
         lines.append(
             f"| `{r['spec_id']}` | {r['category']} | {title} | {r['revision']} "
-            f"| {r['publication_date']} | {r['organization']} | {comps} "
+            f"| {r['publication_date']} | {r['provenance']} | {r['metadata_source']} | {r['organization']} | {comps} "
             f"| `{r['acquisition_status']}` | `{r['local_path']}` |"
         )
 
@@ -1920,11 +2096,26 @@ def render_markdown_manifest(
             "",
             "## 6. Verification & Checksums",
             "",
-            "Complete machine-readable metadata—including SHA-256 checksums for every primary document, archive, and extracted ECN/errata file, authoritative source URLs, related specifications, and redistribution restrictions—is stored in `references/manifest.json`.",
+            "Complete machine-readable metadata—including SHA-256 checksums for every primary document, archive, and extracted ECN/errata file, recorded source URLs, related specifications, and redistribution restrictions—is stored in `references/manifest.json`.",
             "",
         ]
     )
-    return "\n".join(lines)
+    lines.extend([
+        "## 7. Unavailable from Official Source",
+        "",
+        "These documents are excluded from acquisition. Existing mirror copies have not been deleted. No online availability check was performed for this audit.",
+        "",
+        "| Spec ID | Revision | Pub Date | Provenance | Metadata source | Status | Unofficial mirror seen | Existing local path (remove manually) |",
+        "|---|---|---|---|---|---|---|---|",
+    ])
+    for r in unavailable:
+        lines.append(
+            f"| `{r['spec_id']}` | {r['revision']} | {r['publication_date']} "
+            f"| {r['provenance']} | {r['metadata_source']} | `{r['acquisition_status']}` "
+            f"| `{r['unofficial_mirror_seen']}` | `{r['local_path']}` |"
+        )
+    lines.append("")
+    return "\n".join(lines).replace("references/manifest.json", manifest_location)
 
 
 def main() -> int:
@@ -1948,21 +2139,50 @@ def main() -> int:
         default=6,
         help="Concurrent download workers",
     )
+    parser.add_argument(
+        "--manifest-out", type=Path,
+        help="Write JSON manifest here instead of references/manifest.json",
+    )
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="Use cached files only; never download, delete, or extract files",
+    )
     args = parser.parse_args()
+    if args.offline and args.force:
+        parser.error("--offline cannot be combined with --force")
 
     repo_root: Path = args.repo_root.resolve()
     ref_dir = repo_root / "references"
     archives_dir = ref_dir / "archives"
     specs_dir = ref_dir / "specs"
     docs_dir = repo_root / "docs"
-    archives_dir.mkdir(parents=True, exist_ok=True)
-    specs_dir.mkdir(parents=True, exist_ok=True)
+    if not args.offline:
+        archives_dir.mkdir(parents=True, exist_ok=True)
+        specs_dir.mkdir(parents=True, exist_ok=True)
     docs_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Fetching and verifying {len(SPECIFICATIONS)} authoritative USB specification packages into {ref_dir} ..."
+        f"Fetching and verifying {len(SPECIFICATIONS)} USB specification definitions (excluding unavailable sources) in {ref_dir} ..."
     )
 
+    unavailable: list[dict[str, Any]] = [
+        {
+            "spec_id": spec.spec_id,
+            "title": spec.title,
+            "revision": spec.revision,
+            "publication_date": spec.publication_date,
+            "metadata_source": spec.metadata_source,
+            "provenance": spec.provenance,
+            "acquisition_status": spec.acquisition_status,
+            "unofficial_mirror_seen": spec.source_url,
+            "local_path": (
+                Path("references/specs") / CATEGORY_DIR_MAP.get(spec.category, "misc")
+                / spec.filename
+            ).as_posix(),
+        }
+        for spec in SPECIFICATIONS
+        if spec.acquisition_status == "unavailable_from_official_source"
+    ]
     records: list[dict[str, Any]] = []
     errors: list[str] = []
 
@@ -1975,8 +2195,10 @@ def main() -> int:
                 archives_dir,
                 specs_dir,
                 args.force,
+                args.offline,
             ): spec
             for spec in SPECIFICATIONS
+            if spec.acquisition_status != "unavailable_from_official_source"
         }
         for fut in concurrent.futures.as_completed(future_map):
             spec = future_map[fut]
@@ -2017,18 +2239,25 @@ def main() -> int:
         "total_verified_local_files": total_extracted_files,
         "restricted_external_standard_count": len(RESTRICTED_EXTERNAL_STANDARDS),
         "specifications": records,
+        "unavailable_from_official_source": unavailable,
         "superseded_specifications": SUPERSEDED_SPECIFICATIONS,
         "restricted_external_standards": RESTRICTED_EXTERNAL_STANDARDS,
     }
 
-    manifest_path = ref_dir / "manifest.json"
+    manifest_path = args.manifest_out or ref_dir / "manifest.json"
+    if not manifest_path.is_absolute():
+        manifest_path = repo_root / manifest_path
+    manifest_location = (
+        manifest_path.relative_to(repo_root).as_posix()
+        if manifest_path.is_relative_to(repo_root) else str(manifest_path)
+    )
     manifest_path.write_text(
         json.dumps(manifest_json, indent=2) + "\n", encoding="utf-8"
     )
 
     md_manifest_path = docs_dir / "SPEC_MANIFEST.md"
     md_manifest_path.write_text(
-        render_markdown_manifest(records, generated_at), encoding="utf-8"
+        render_markdown_manifest(records, generated_at, unavailable, manifest_location), encoding="utf-8"
     )
 
     newly = sum(1 for r in records if r["downloaded_now"])
@@ -2037,7 +2266,7 @@ def main() -> int:
         f"({newly} newly downloaded, {len(records) - newly} cached; "
         f"{total_extracted_files} total verified files)."
     )
-    print(f"  Machine-readable manifest: {manifest_path.relative_to(repo_root)}")
+    print(f"  Machine-readable manifest: {manifest_location}")
     print(f"  Documentation manifest:    {md_manifest_path.relative_to(repo_root)}")
     return 0
 
