@@ -78,6 +78,12 @@ struct dcd_capabilities
 ///       method here is ISR safe unless a driver documents otherwise.
 /// @note Buffers passed to @ref submit_transfer are caller-owned and must stay valid and
 ///       unmodified until the matching transfer_complete event (or @ref close_endpoint).
+/// @note Every method other than @ref init and @ref capabilities returns
+///       @ref core::error::invalid_state when called before @ref init.
+/// @note On bus reset the driver completes every pending transfer as cancelled, clears the
+///       device address and all endpoint halts, and then reports bus_reset. Non-zero endpoints
+///       stay open; the device stack closes them when it returns to the Default state
+///       (USB 2.0 §9.1.1).
 class device_controller
 {
 public:

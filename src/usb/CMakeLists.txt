@@ -3,7 +3,9 @@
 
 iris_add_module(iris_usb
     ALIAS iris::usb
-    INTERFACE
+    SOURCES
+        crc.cpp
+        setup_packet.cpp
     PUBLIC_DEPS iris::core
 )
 

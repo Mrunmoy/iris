@@ -3,6 +3,8 @@
 
 iris_add_test_executable(test_usb
     SOURCES
+        test_crc.cpp
+        test_setup_packet.cpp
         test_types.cpp
     DEPS
         iris::usb

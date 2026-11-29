@@ -128,7 +128,10 @@ public:
     /// @brief Queue a transfer.
     /// @param request Transfer description; referenced memory must outlive completion.
     /// @return A handle, or @ref core::error::no_buffer, @ref core::error::invalid_argument,
-    ///         @ref core::error::bandwidth_exceeded.
+    ///         @ref core::error::bandwidth_exceeded, or @ref core::error::invalid_state before
+    ///         @ref init.
+    /// @note Several transfers may be queued on one endpoint; they complete in submission
+    ///       order. Drivers that cannot queue return @ref core::error::busy.
     [[nodiscard]] virtual core::result<hcd_transfer_handle>
     submit_transfer(const hcd_transfer_request& request) noexcept = 0;
 
