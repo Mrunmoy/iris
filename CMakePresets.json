@@ -1,0 +1,58 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "host-debug",
+            "displayName": "Host Debug",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/host-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "IRIS_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "host-sanitizers",
+            "displayName": "Host Debug + ASan/UBSan",
+            "inherits": "host-debug",
+            "binaryDir": "${sourceDir}/build/host-sanitizers",
+            "cacheVariables": { "IRIS_ENABLE_SANITIZERS": "ON" }
+        },
+        {
+            "name": "host-release",
+            "displayName": "Host Release",
+            "inherits": "host-debug",
+            "binaryDir": "${sourceDir}/build/host-release",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+        },
+        {
+            "name": "arm-cortex-m4",
+            "displayName": "ARM Cortex-M4F MinSizeRel (STM32F4)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/arm-m4",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/arm-cortex-m4.cmake",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "MinSizeRel", "IRIS_BUILD_EXAMPLES": "OFF" }
+        },
+        {
+            "name": "arm-cortex-a9",
+            "displayName": "ARM Cortex-A9 MinSizeRel (Zynq-7000)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/arm-a9",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/arm-cortex-a9.cmake",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "MinSizeRel", "IRIS_BUILD_EXAMPLES": "OFF" }
+        }
+    ],
+    "buildPresets": [
+        { "name": "host-debug", "configurePreset": "host-debug" },
+        { "name": "host-sanitizers", "configurePreset": "host-sanitizers" },
+        { "name": "host-release", "configurePreset": "host-release" },
+        { "name": "arm-cortex-m4", "configurePreset": "arm-cortex-m4" },
+        { "name": "arm-cortex-a9", "configurePreset": "arm-cortex-a9" }
+    ],
+    "testPresets": [
+        { "name": "host-debug", "configurePreset": "host-debug", "output": { "outputOnFailure": true } },
+        { "name": "host-sanitizers", "configurePreset": "host-sanitizers", "output": { "outputOnFailure": true } }
+    ]
+}
