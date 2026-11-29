@@ -62,6 +62,8 @@ the lead's approval and a note in `docs/DESIGN_DECISIONS.md`.
 | `iris/pal/host_controller.hpp` | HCD contract: root ports, transfer submission, events |
 | `iris/pal/monotonic_clock.hpp` | `now_us()` |
 | `iris/pal/critical_section.hpp`, `logger.hpp` | As in Charon |
+| `iris/device/descriptor_provider.hpp` (M2) | Encoded descriptors and endpoint layout for the device stack |
+| `iris/device/control_handler.hpp` (M2) | Class/vendor control request hook, routed by recipient |
 
 ### Controller model
 
