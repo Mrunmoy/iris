@@ -7,6 +7,7 @@ iris_add_module(iris_usb
         crc.cpp
         descriptors.cpp
         setup_packet.cpp
+        isoc.cpp
     PUBLIC_DEPS iris::core
 )
 
