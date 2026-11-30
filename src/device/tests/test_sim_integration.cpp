@@ -375,6 +375,15 @@ TEST_F(sim_integration_test, enumerates_and_moves_bulk)
     EXPECT_EQ(host_event.status, hcd_transfer_status::completed);
     EXPECT_EQ(host_event.actual_length, 11U);
     EXPECT_EQ(host_in, device_in);
+
+    // Power interruption: sim_bus reports vbus_changed(false); stack returns to Attached.
+    ASSERT_EQ(bus.host().set_port_power(1U, false), error::ok);
+    ASSERT_EQ(pump_device(8U), error::ok);
+    EXPECT_EQ(stack.state(), device_state::attached);
+    EXPECT_EQ(stack.configuration(), 0U);
+    EXPECT_EQ(stack.address(), 0U);
+    ASSERT_TRUE(bus.host().poll_event(host_event));
+    EXPECT_EQ(host_event.type, hcd_event_type::port_disconnected);
 }
 
 } // namespace

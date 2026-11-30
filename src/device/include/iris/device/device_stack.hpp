@@ -24,7 +24,8 @@ namespace iris::device
 {
 
 /// @brief Optional application hook for events the Chapter 9 layer does not consume itself.
-/// @note Every method has a no-op default. Called from @ref device_stack_core::poll only.
+/// @note Every method has a no-op default. Called from @ref device_stack_core::poll, and also
+///       from @ref device_stack_core::start / @ref device_stack_core::stop for state changes.
 /// @note Temporary (DD-011, DD-012): non-EP0 completions, halt-cleared notifications, and
 ///       TEST_MODE entry live here for M2. M3 adds `device_controller::enter_test_mode`; M4
 ///       moves class-endpoint completions and halt-cleared onto the owning control_handler.

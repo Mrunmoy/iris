@@ -24,6 +24,9 @@ protected:
         ASSERT_EQ(bus.device().connect(), core::error::ok);
         ASSERT_EQ(bus.host().set_port_power(1U, true), core::error::ok);
         ASSERT_EQ(bus.step(), core::error::ok);
+        ASSERT_TRUE(bus.device().poll_event(de));
+        ASSERT_EQ(de.type, dcd_event_type::vbus_changed);
+        ASSERT_TRUE(de.vbus_present);
         ASSERT_TRUE(bus.host().poll_event(he));
         ASSERT_EQ(he.type, hcd_event_type::port_connected);
         ASSERT_EQ(bus.host().reset_port(1U), core::error::ok);
@@ -579,6 +582,12 @@ TEST_F(sim_bus_test, power_off_and_explicit_disconnect_cancel)
         EXPECT_EQ(he.type, hcd_event_type::port_disconnected);
         ASSERT_TRUE(bus.device().poll_event(de));
         EXPECT_EQ(de.status, transfer_status::cancelled);
+        if (power_off)
+        {
+            ASSERT_TRUE(bus.device().poll_event(de));
+            EXPECT_EQ(de.type, dcd_event_type::vbus_changed);
+            EXPECT_FALSE(de.vbus_present);
+        }
         EXPECT_EQ(bus.host().reset_port(1U), core::error::disconnected);
         if (!power_off)
         {
@@ -610,6 +619,8 @@ TEST(sim_bus_contract, attach_needs_power_and_speed_is_minimum)
             EXPECT_FALSE(bus.host().poll_event(he));
             ASSERT_EQ(bus.host().set_port_power(1U, true), core::error::ok);
             ASSERT_EQ(bus.step(), core::error::ok);
+            ASSERT_TRUE(bus.device().poll_event(de));
+            ASSERT_EQ(de.type, dcd_event_type::vbus_changed);
             ASSERT_TRUE(bus.host().poll_event(he));
             ASSERT_EQ(bus.host().reset_port(1U), core::error::ok);
             ASSERT_EQ(bus.step(), core::error::ok);
@@ -627,11 +638,15 @@ TEST(sim_bus_contract, saturated_queues_keep_every_completion)
 {
     // DD-009/010: reserved slots cannot be consumed by topology events.
     sim::sim_bus<2U, 2U, 2U> bus{};
+    hcd_event he{};
+    dcd_event de{};
     ASSERT_EQ(bus.device().init(), core::error::ok);
     ASSERT_EQ(bus.host().init(), core::error::ok);
     ASSERT_EQ(bus.device().connect(), core::error::ok);
     ASSERT_EQ(bus.host().set_port_power(1U, true), core::error::ok);
-    ASSERT_EQ(bus.step(), core::error::ok); // One queued attach event.
+    ASSERT_EQ(bus.step(), core::error::ok); // Queues host attach + device VBUS.
+    ASSERT_TRUE(bus.device().poll_event(de));
+    ASSERT_EQ(de.type, dcd_event_type::vbus_changed);
     hcd_transfer_request r{};
     r.type = usb::transfer_type::bulk;
     r.endpoint = usb::endpoint_address{0x81U};
@@ -649,7 +664,6 @@ TEST(sim_bus_contract, saturated_queues_keep_every_completion)
     EXPECT_EQ(bus.device().submit_transfer(usb::endpoint_address{0x81U}, {}), core::error::busy);
     ASSERT_EQ(bus.device().disconnect(), core::error::ok);
     EXPECT_EQ(bus.step(), core::error::queue_full);
-    hcd_event he{};
     ASSERT_TRUE(bus.host().poll_event(he));
     EXPECT_EQ(he.type, hcd_event_type::port_connected);
     ASSERT_EQ(bus.step(), core::error::ok);
@@ -658,7 +672,6 @@ TEST(sim_bus_contract, saturated_queues_keep_every_completion)
     EXPECT_EQ(he.status, hcd_transfer_status::cancelled);
     ASSERT_TRUE(bus.host().poll_event(he));
     EXPECT_EQ(he.type, hcd_event_type::port_disconnected);
-    dcd_event de{};
     for (size_t i = 0U; i < 2U; ++i)
     {
         ASSERT_TRUE(bus.device().poll_event(de));
@@ -787,6 +800,8 @@ TEST(sim_bus_contract, setup_and_reset_backpressure_can_be_drained)
     ASSERT_EQ(bus.device().connect(), core::error::ok);
     ASSERT_EQ(bus.host().set_port_power(1U, true), core::error::ok);
     ASSERT_EQ(bus.step(), core::error::ok);
+    ASSERT_TRUE(bus.device().poll_event(de));
+    ASSERT_EQ(de.type, dcd_event_type::vbus_changed);
     ASSERT_TRUE(bus.host().poll_event(he));
     ASSERT_EQ(bus.host().reset_port(1U), core::error::ok);
     ASSERT_EQ(bus.step(), core::error::ok);

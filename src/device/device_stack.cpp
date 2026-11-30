@@ -381,7 +381,13 @@ void device_stack_core::on_setup(const usb::setup_packet& setup) noexcept
     }
     // Host-to-device with a Data stage: pick the handler now, call it once all wLength bytes
     // arrived. Only class, vendor, and interface-owned standard requests carry OUT data here
-    // (SET_DESCRIPTOR is not supported, §9.4.8).
+    // (SET_DESCRIPTOR is not supported, §9.4.8). Reserved types (Table 9-2) must STALL before
+    // the Data stage is primed, matching the no-data and IN paths that go through dispatch().
+    if (usb::request_kind(setup) == usb::request_type::reserved)
+    {
+        stall_pipe();
+        return;
+    }
     control_handler* const handler =
         usb::request_kind(setup) == usb::request_type::standard && !routes_to_handler(setup)
             ? nullptr

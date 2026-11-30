@@ -331,5 +331,16 @@ TEST_F(control, reserved_request_type_stalls)
     expect_stall(k_out_device | k_type_reserved, 0U, 0U, 0U, 0U);
 }
 
+TEST_F(control, reserved_request_type_with_out_data_stalls_before_handler)
+{
+    // Reserved OUT with a Data stage must STALL at SETUP time; a device handler must not run.
+    recording_handler device_handler{};
+    ASSERT_EQ(stack.register_device_handler(device_handler), error::ok);
+    to_address();
+    expect_stall(k_out_device | k_type_reserved, 0x10U, 0U, 0U, 1U);
+    EXPECT_EQ(device_handler.calls, 0U);
+    EXPECT_FALSE(dcd.has_pending(k_ep0_out));
+}
+
 } // namespace
 } // namespace iris::device::test

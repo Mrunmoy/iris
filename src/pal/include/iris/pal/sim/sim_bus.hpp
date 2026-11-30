@@ -458,6 +458,36 @@ public:
             m_disconnect_fault = false;
             m_connected = false;
         }
+        // VBUS is visible to the device independently of soft-connect. Power loss cancels
+        // transfers and reports vbus_changed(false) so the stack can leave Configured/Address.
+        if (m_device_initialised && m_powered != m_observed_powered)
+        {
+            const bool attach_changing = attached() != m_observed_connected;
+            if (!device_room() || (attach_changing && !host_room()))
+            {
+                return core::error::queue_full;
+            }
+            if (!m_powered)
+            {
+                cancel_host();
+                cancel_device();
+                m_address_pending = false;
+                m_enabled = false;
+                m_reset = false;
+            }
+            m_observed_powered = m_powered;
+            dcd_event vbus{};
+            vbus.type = dcd_event_type::vbus_changed;
+            vbus.vbus_present = m_powered;
+            push_device(vbus);
+            if (attach_changing)
+            {
+                m_observed_connected = attached();
+                host_port_event(m_observed_connected ? hcd_event_type::port_connected
+                                                     : hcd_event_type::port_disconnected);
+            }
+            return core::error::ok;
+        }
         if (attached() != m_observed_connected)
         {
             const bool connected = attached();
@@ -947,6 +977,7 @@ private:
     bool m_connected{false};
     bool m_observed_connected{false};
     bool m_powered{false};
+    bool m_observed_powered{false};
     bool m_enabled{false};
     bool m_reset{false};
     bool m_corrupt{false};

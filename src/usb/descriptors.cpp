@@ -39,7 +39,7 @@ core::error device_descriptor::encode(const std::span<uint8_t> bytes) const noex
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 1U;
+    bytes[1] = ch9::k_descriptor_device;
     const core::error bcd_usb_error = core::store_le16(bytes, 2U, bcd_usb);
     if (bcd_usb_error != core::error::ok)
     {
@@ -73,7 +73,7 @@ core::error device_descriptor::encode(const std::span<uint8_t> bytes) const noex
 core::result<device_descriptor>
 device_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 1U);
+    const core::error header_error = check_header(bytes, k_size, ch9::k_descriptor_device);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -120,7 +120,7 @@ core::error device_qualifier_descriptor::encode(const std::span<uint8_t> bytes) 
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 6U;
+    bytes[1] = ch9::k_descriptor_device_qualifier;
     const core::error bcd_usb_error = core::store_le16(bytes, 2U, bcd_usb);
     if (bcd_usb_error != core::error::ok)
     {
@@ -137,7 +137,8 @@ core::error device_qualifier_descriptor::encode(const std::span<uint8_t> bytes) 
 core::result<device_qualifier_descriptor>
 device_qualifier_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 6U);
+    const core::error header_error =
+        check_header(bytes, k_size, ch9::k_descriptor_device_qualifier);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -164,7 +165,7 @@ core::error configuration_descriptor::encode(const std::span<uint8_t> bytes) con
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 2U;
+    bytes[1] = ch9::k_descriptor_configuration;
     const core::error w_total_length_error = core::store_le16(bytes, 2U, w_total_length);
     if (w_total_length_error != core::error::ok)
     {
@@ -180,7 +181,7 @@ core::error configuration_descriptor::encode(const std::span<uint8_t> bytes) con
 core::result<configuration_descriptor>
 configuration_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 2U);
+    const core::error header_error = check_header(bytes, k_size, ch9::k_descriptor_configuration);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -207,7 +208,7 @@ other_speed_configuration_descriptor::encode(const std::span<uint8_t> bytes) con
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 7U;
+    bytes[1] = ch9::k_descriptor_other_speed_configuration;
     const core::error w_total_length_error = core::store_le16(bytes, 2U, w_total_length);
     if (w_total_length_error != core::error::ok)
     {
@@ -223,7 +224,8 @@ other_speed_configuration_descriptor::encode(const std::span<uint8_t> bytes) con
 core::result<other_speed_configuration_descriptor>
 other_speed_configuration_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 7U);
+    const core::error header_error =
+        check_header(bytes, k_size, ch9::k_descriptor_other_speed_configuration);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -249,7 +251,7 @@ core::error interface_descriptor::encode(const std::span<uint8_t> bytes) const n
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 4U;
+    bytes[1] = ch9::k_descriptor_interface;
     bytes[2] = b_interface_number;
     bytes[3] = b_alternate_setting;
     bytes[4] = b_num_endpoints;
@@ -262,7 +264,7 @@ core::error interface_descriptor::encode(const std::span<uint8_t> bytes) const n
 core::result<interface_descriptor>
 interface_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 4U);
+    const core::error header_error = check_header(bytes, k_size, ch9::k_descriptor_interface);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -284,7 +286,7 @@ core::error endpoint_descriptor::encode(const std::span<uint8_t> bytes) const no
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 5U;
+    bytes[1] = ch9::k_descriptor_endpoint;
     bytes[2] = b_endpoint_address;
     bytes[3] = bm_attributes;
     const core::error w_max_packet_size_error = core::store_le16(bytes, 4U, w_max_packet_size);
@@ -298,7 +300,7 @@ core::error endpoint_descriptor::encode(const std::span<uint8_t> bytes) const no
 core::result<endpoint_descriptor>
 endpoint_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 5U);
+    const core::error header_error = check_header(bytes, k_size, ch9::k_descriptor_endpoint);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -322,7 +324,7 @@ core::error interface_association_descriptor::encode(const std::span<uint8_t> by
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 11U;
+    bytes[1] = ch9::k_descriptor_interface_association;
     bytes[2] = b_first_interface;
     bytes[3] = b_interface_count;
     bytes[4] = b_function_class;
@@ -334,7 +336,8 @@ core::error interface_association_descriptor::encode(const std::span<uint8_t> by
 core::result<interface_association_descriptor>
 interface_association_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 11U);
+    const core::error header_error =
+        check_header(bytes, k_size, ch9::k_descriptor_interface_association);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -355,7 +358,7 @@ core::error bos_descriptor::encode(const std::span<uint8_t> bytes) const noexcep
         return core::error::invalid_length;
     }
     bytes[0] = k_size;
-    bytes[1] = 15U;
+    bytes[1] = ch9::k_descriptor_bos;
     const core::error w_total_length_error = core::store_le16(bytes, 2U, w_total_length);
     if (w_total_length_error != core::error::ok)
     {
@@ -366,7 +369,7 @@ core::error bos_descriptor::encode(const std::span<uint8_t> bytes) const noexcep
 }
 core::result<bos_descriptor> bos_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 15U);
+    const core::error header_error = check_header(bytes, k_size, ch9::k_descriptor_bos);
     if (header_error != core::error::ok)
     {
         return header_error;
@@ -392,7 +395,7 @@ core::error usb20_extension_descriptor::encode(const std::span<uint8_t> bytes) c
         return core::error::malformed;
     }
     bytes[0] = k_size;
-    bytes[1] = 16U;
+    bytes[1] = ch9::k_descriptor_device_capability;
     bytes[2] = b_dev_capability_type;
     const core::error bm_attributes_error = core::store_le32(bytes, 3U, bm_attributes);
     if (bm_attributes_error != core::error::ok)
@@ -404,7 +407,8 @@ core::error usb20_extension_descriptor::encode(const std::span<uint8_t> bytes) c
 core::result<usb20_extension_descriptor>
 usb20_extension_descriptor::decode(const std::span<const uint8_t> bytes) noexcept
 {
-    const core::error header_error = check_header(bytes, k_size, 16U);
+    const core::error header_error =
+        check_header(bytes, k_size, ch9::k_descriptor_device_capability);
     if (header_error != core::error::ok)
     {
         return header_error;
