@@ -9,6 +9,12 @@
 add_executable(bench_iris_codecs_smoke bench_iris_codecs_smoke.cpp)
 target_compile_features(bench_iris_codecs_smoke PRIVATE cxx_std_20)
 iris_apply_warnings(bench_iris_codecs_smoke)
+if(IRIS_ENABLE_SANITIZERS AND NOT CMAKE_CROSSCOMPILING)
+    target_compile_options(bench_iris_codecs_smoke PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer)
+    target_link_options(bench_iris_codecs_smoke PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr)
+endif()
 target_link_libraries(bench_iris_codecs_smoke PRIVATE iris::usb iris::msc)
 add_test(NAME bench_iris_codecs_smoke COMMAND bench_iris_codecs_smoke)
 set_tests_properties(bench_iris_codecs_smoke PROPERTIES LABELS "bench")
@@ -37,6 +43,12 @@ FetchContent_MakeAvailable(googlebenchmark)
 add_executable(bench_iris_codecs bench_iris_codecs.cpp)
 target_compile_features(bench_iris_codecs PRIVATE cxx_std_20)
 iris_apply_warnings(bench_iris_codecs)
+if(IRIS_ENABLE_SANITIZERS AND NOT CMAKE_CROSSCOMPILING)
+    target_compile_options(bench_iris_codecs PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer)
+    target_link_options(bench_iris_codecs PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr)
+endif()
 target_link_libraries(bench_iris_codecs PRIVATE iris::usb iris::msc benchmark::benchmark)
 add_test(NAME bench_iris_codecs COMMAND bench_iris_codecs --benchmark_min_time=0.01s)
 set_tests_properties(bench_iris_codecs PROPERTIES LABELS "bench")
@@ -60,6 +72,12 @@ endif()
 add_executable(bench_tinyusb_compare bench_tinyusb_compare.cpp)
 target_compile_features(bench_tinyusb_compare PRIVATE cxx_std_20)
 iris_apply_warnings(bench_tinyusb_compare)
+if(IRIS_ENABLE_SANITIZERS AND NOT CMAKE_CROSSCOMPILING)
+    target_compile_options(bench_tinyusb_compare PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer)
+    target_link_options(bench_tinyusb_compare PRIVATE
+        -fsanitize=address,undefined -fno-sanitize=vptr)
+endif()
 target_include_directories(bench_tinyusb_compare PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/tinyusb_stub"
 )

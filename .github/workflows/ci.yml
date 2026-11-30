@@ -24,7 +24,7 @@ jobs:
       - name: Check formatting
         run: |
           DIRS="src"
-          for d in examples fuzz benchmarks usblab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+          for d in examples fuzz bench benchmarks usblab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
