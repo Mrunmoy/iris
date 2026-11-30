@@ -158,6 +158,19 @@ public:
     ///         @ref core::error::invalid_state when the bus is not suspended.
     [[nodiscard]] virtual core::error remote_wakeup() noexcept = 0;
 
+    // ── test mode ────────────────────────────────────────────
+
+    /// @brief Enter a high-speed test mode after SET_FEATURE(TEST_MODE) Status (USB 2.0 §9.4.9).
+    /// @param selector Test selector (Table 9-7 / TEST_MODE ECN), from wIndex[15:8].
+    /// @return @ref core::error::ok, @ref core::error::unsupported, or
+    ///         @ref core::error::invalid_argument for an unknown selector.
+    /// @note Default returns unsupported so mocks and simulators stay valid (DD-011). Controllers
+    ///       that implement Test_J/K/SE0_NAK/Packet override this.
+    [[nodiscard]] virtual core::error enter_test_mode(uint8_t /*selector*/) noexcept
+    {
+        return core::error::unsupported;
+    }
+
     // ── events ───────────────────────────────────────────────
 
     /// @brief Non-blocking retrieval of the next controller event.

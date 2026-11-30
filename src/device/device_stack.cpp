@@ -444,6 +444,8 @@ void device_stack_core::on_status_complete() noexcept
             break;
         case post_status_action::test_mode:
             // §9.4.9 (p.258): the port enters test mode only after the Status stage.
+            // DD-011: hardware entry is on device_controller; listener remains an app hook.
+            (void)m_controller.enter_test_mode(m_post_status_value);
             if (m_listener != nullptr)
             {
                 m_listener->enter_test_mode(m_post_status_value);

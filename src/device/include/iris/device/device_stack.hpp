@@ -57,7 +57,7 @@ public:
     /// @brief Report whether SET_FEATURE(TEST_MODE) with @p selector can be honoured.
     /// @param selector Test selector (Table 9-7 / TEST_MODE ECN), from wIndex[15:8].
     /// @return true to accept the request; false makes the stack STALL it.
-    /// @note Temporary until M3 adds device_controller::enter_test_mode (DD-011).
+    /// @note Policy veto only; hardware entry is `device_controller::enter_test_mode` (DD-011).
     [[nodiscard]] virtual bool test_mode_supported(uint8_t /*selector*/) const noexcept
     {
         return false;
@@ -65,7 +65,7 @@ public:
 
     /// @brief Put the upstream port into test mode; called after the Status stage (§9.4.9).
     /// @param selector Accepted test selector.
-    /// @note Temporary until M3 adds device_controller::enter_test_mode (DD-011).
+    /// @note Optional application notification after controller entry (DD-011).
     virtual void enter_test_mode(uint8_t /*selector*/) noexcept {}
 
 protected:
