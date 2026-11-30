@@ -97,6 +97,12 @@ scsi_command_result scsi_block_device::execute(const std::span<const uint8_t> cd
 scsi_command_result scsi_block_device::inquiry(const std::span<uint8_t> data) noexcept
 {
     constexpr size_t k_len = 36U;
+    // Empty buffer: announce Di intent for BOT matrix probing (Hn/Di, Ho/Di).
+    if (data.empty())
+    {
+        clear_sense();
+        return scsi_command_result{true, true, static_cast<uint32_t>(k_len)};
+    }
     if (data.size() < 5U)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);
@@ -132,6 +138,10 @@ scsi_command_result scsi_block_device::inquiry(const std::span<uint8_t> data) no
 scsi_command_result scsi_block_device::request_sense(const std::span<uint8_t> data) noexcept
 {
     constexpr size_t k_len = 18U;
+    if (data.empty())
+    {
+        return scsi_command_result{true, true, static_cast<uint32_t>(k_len)};
+    }
     if (data.size() < k_len)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);
@@ -151,6 +161,11 @@ scsi_command_result scsi_block_device::request_sense(const std::span<uint8_t> da
 
 scsi_command_result scsi_block_device::read_capacity10(const std::span<uint8_t> data) noexcept
 {
+    if (data.empty())
+    {
+        clear_sense();
+        return scsi_command_result{true, true, 8U};
+    }
     if (data.size() < 8U)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);
@@ -168,6 +183,11 @@ scsi_command_result scsi_block_device::read_capacity10(const std::span<uint8_t> 
 scsi_command_result scsi_block_device::mode_sense6(const std::span<const uint8_t> /*cdb*/,
                                                    const std::span<uint8_t> data) noexcept
 {
+    if (data.empty())
+    {
+        clear_sense();
+        return scsi_command_result{true, true, 4U};
+    }
     if (data.size() < 4U)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);
@@ -183,6 +203,11 @@ scsi_command_result scsi_block_device::mode_sense6(const std::span<const uint8_t
 scsi_command_result
 scsi_block_device::read_format_capacities(const std::span<uint8_t> data) noexcept
 {
+    if (data.empty())
+    {
+        clear_sense();
+        return scsi_command_result{true, true, 12U};
+    }
     if (data.size() < 12U)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);
@@ -219,6 +244,11 @@ scsi_command_result scsi_block_device::read10(const std::span<const uint8_t> cdb
         return fail(k_sense_key_illegal_request, k_asc_lba_out_of_range);
     }
     const uint32_t bytes = count * m_store.block_size();
+    if (data.empty())
+    {
+        clear_sense();
+        return scsi_command_result{true, true, bytes};
+    }
     if (data.size() < bytes)
     {
         return fail(k_sense_key_illegal_request, k_asc_invalid_field);

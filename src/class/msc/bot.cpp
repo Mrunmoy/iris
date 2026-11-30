@@ -114,6 +114,7 @@ core::result<size_t> bot_device::handle_request(const usb::setup_packet& setup,
         m_data_length = 0U;
         m_data_offset = 0U;
         m_csw_ready = false;
+        m_command_failed = false;
         return size_t{0U};
     }
     if (setup.bm_request_type == k_bot_bm_request_type_in &&
@@ -139,7 +140,8 @@ core::error bot_device::feed_bulk_out(const std::span<const uint8_t> bytes) noex
 {
     if (m_needs_reset)
     {
-        return core::error::invalid_state;
+        // §6.6.1: device may accept and discard OUT data until Reset Recovery.
+        return core::error::ok;
     }
     if (m_phase == phase::idle)
     {
@@ -148,28 +150,39 @@ core::error bot_device::feed_bulk_out(const std::span<const uint8_t> bytes) noex
     if (m_phase == phase::data_out)
     {
         const uint32_t remaining = m_data_length - m_data_offset;
-        if (bytes.size() > remaining)
-        {
-            prepare_csw(csw_status::phase_error, 0U);
-            m_phase = phase::status;
-            return core::error::babble;
-        }
-        for (size_t i = 0U; i < bytes.size(); ++i)
+        const uint32_t take =
+            bytes.size() < remaining ? static_cast<uint32_t>(bytes.size()) : remaining;
+        for (size_t i = 0U; i < take; ++i)
         {
             m_data[m_data_offset + static_cast<uint32_t>(i)] = bytes[i];
         }
-        m_data_offset += static_cast<uint32_t>(bytes.size());
-        if (m_data_offset >= m_data_length)
+        m_data_offset += take;
+        if (m_data_offset < m_data_length)
         {
-            const scsi_command_result result =
-                m_scsi.execute(std::span<const uint8_t>{m_cbw.cbwcb}.first(m_cbw.b_cbw_cb_length),
-                               std::span<uint8_t>{m_data}.first(m_data_length));
-            const uint32_t residue = m_cbw.d_cbw_data_transfer_length > m_data_length
-                                         ? m_cbw.d_cbw_data_transfer_length - m_data_length
+            return core::error::ok;
+        }
+        // Device-intended length may be less than host (Case 11); only process intended.
+        const uint32_t process = m_device_length < m_data_length ? m_device_length : m_data_length;
+        const scsi_command_result result =
+            m_scsi.execute(std::span<const uint8_t>{m_cbw.cbwcb}.first(m_cbw.b_cbw_cb_length),
+                           std::span<uint8_t>{m_data}.first(process));
+        if (m_phase_error)
+        {
+            prepare_csw(csw_status::phase_error, 0U);
+            (void)m_endpoints.halt_bulk_out();
+        }
+        else
+        {
+            const uint32_t residue = m_cbw.d_cbw_data_transfer_length > process
+                                         ? m_cbw.d_cbw_data_transfer_length - process
                                          : 0U;
             prepare_csw(result.success ? csw_status::passed : csw_status::failed, residue);
-            m_phase = phase::status;
+            if (residue != 0U)
+            {
+                (void)m_endpoints.halt_bulk_out();
+            }
         }
+        m_phase = phase::status;
         return core::error::ok;
     }
     return core::error::invalid_state;
@@ -179,7 +192,7 @@ core::result<size_t> bot_device::pull_bulk_in(const std::span<uint8_t> out) noex
 {
     if (m_needs_reset)
     {
-        return core::error::invalid_state;
+        return core::error::stall;
     }
     if (m_phase == phase::data_in)
     {
@@ -192,14 +205,23 @@ core::result<size_t> bot_device::pull_bulk_in(const std::span<uint8_t> out) noex
         m_data_offset += static_cast<uint32_t>(n);
         if (m_data_offset >= m_data_length)
         {
-            const uint32_t residue = m_cbw.d_cbw_data_transfer_length > m_data_length
-                                         ? m_cbw.d_cbw_data_transfer_length - m_data_length
-                                         : 0U;
-            prepare_csw(csw_status::passed, residue);
-            // If SCSI already failed, overwrite.
-            if (m_csw.b_csw_status == csw_status::failed)
+            const uint32_t host_len = m_cbw.d_cbw_data_transfer_length;
+            const uint32_t residue = host_len > m_data_length ? host_len - m_data_length : 0U;
+            if (!m_csw_ready)
             {
-                // keep failed
+                if (m_phase_error)
+                {
+                    prepare_csw(csw_status::phase_error, 0U);
+                }
+                else
+                {
+                    prepare_csw(m_command_failed ? csw_status::failed : csw_status::passed,
+                                residue);
+                }
+            }
+            if (residue != 0U || m_phase_error)
+            {
+                (void)m_endpoints.halt_bulk_in();
             }
             m_phase = phase::status;
         }
@@ -218,6 +240,8 @@ core::result<size_t> bot_device::pull_bulk_in(const std::span<uint8_t> out) noex
         }
         m_csw_ready = false;
         m_phase = phase::idle;
+        m_phase_error = false;
+        m_command_failed = false;
         return k_csw_size;
     }
     return core::error::invalid_state;
@@ -238,83 +262,153 @@ core::error bot_device::accept_cbw(const std::span<const uint8_t> bytes) noexcep
         return core::error::malformed;
     }
     m_cbw = decoded.value();
-    // Meaningful CBW §6.2.2: reserved bits clear, LUN in range, CB length 1..16.
-    if ((m_cbw.bm_cbw_flags & 0x3FU) != 0U || (bytes[13] & 0xF0U) != 0U ||
+    // Meaningful CBW §6.2.2: reserved/obsolete bits clear, LUN in range, CB length 1..16.
+    // bmCBWFlags bit 6 obsolete + bits 5..0 reserved must be zero (keep only Direction bit 7).
+    if ((m_cbw.bm_cbw_flags & 0x7FU) != 0U || (bytes[13] & 0xF0U) != 0U ||
         (bytes[14] & 0xE0U) != 0U || m_cbw.b_cbw_lun > m_max_lun || m_cbw.b_cbw_cb_length < 1U ||
         m_cbw.b_cbw_cb_length > 16U)
     {
-        // Response to non-meaningful CBW is unspecified; stall and require reset.
+        // Response to non-meaningful CBW is unspecified; stall both and require reset.
         enter_needs_reset();
         return core::error::malformed;
     }
 
+    m_phase_error = false;
+    m_command_failed = false;
+    m_device_length = 0U;
+    m_csw_ready = false;
+
     const uint32_t host_len = m_cbw.d_cbw_data_transfer_length;
     const bool host_in = m_cbw.data_in();
+    const std::span<const uint8_t> cdb =
+        std::span<const uint8_t>{m_cbw.cbwcb}.first(m_cbw.b_cbw_cb_length);
 
+    // Hn — host expects no data (§6.7.1).
     if (host_len == 0U)
     {
-        // Hn: execute with empty data buffer.
-        const scsi_command_result result =
-            m_scsi.execute(std::span<const uint8_t>{m_cbw.cbwcb}.first(m_cbw.b_cbw_cb_length), {});
-        prepare_csw(result.success ? csw_status::passed : csw_status::failed, 0U);
-        // If the device wanted data (Di/Do) but host said none → phase error (Hn/Di, Hn/Do).
-        if (result.data_length != 0U)
+        const scsi_command_result result = m_scsi.execute(cdb, {});
+        // Case (1) Hn = Dn.
+        if (result.data_length == 0U && !result.data_in)
         {
-            prepare_csw(csw_status::phase_error, 0U);
+            prepare_csw(result.success ? csw_status::passed : csw_status::failed, 0U);
+            m_phase = phase::status;
+            return core::error::ok;
         }
+        // Cases (2)/(3) Hn < Di / Hn < Do — phase error.
+        prepare_csw(csw_status::phase_error, 0U);
+        (void)m_endpoints.halt_bulk_in();
         m_phase = phase::status;
         return core::error::ok;
     }
 
+    // Hi — host expects Data-In (§6.7.2).
     if (host_in)
     {
-        // Hi: device produces data-in.
         std::span<uint8_t> buf{m_data};
         if (host_len < buf.size())
         {
             buf = buf.first(host_len);
         }
-        const scsi_command_result result =
-            m_scsi.execute(std::span<const uint8_t>{m_cbw.cbwcb}.first(m_cbw.b_cbw_cb_length), buf);
-        if (!result.data_in && result.data_length == 0U && result.success)
+        const scsi_command_result result = m_scsi.execute(cdb, buf);
+        m_command_failed = !result.success;
+
+        // Case (8) Hi <> Do — device intends Out.
+        if (!result.data_in && result.data_length != 0U)
         {
-            // Hi/Dn: host expects IN, device has none → phase error / STALL IN.
+            prepare_csw(csw_status::phase_error, 0U);
             (void)m_endpoints.halt_bulk_in();
-            prepare_csw(csw_status::phase_error, host_len);
             m_phase = phase::status;
             return core::error::ok;
         }
-        m_data_length = result.data_length <= host_len ? result.data_length : host_len;
-        if (!result.success)
+
+        // Case (4) Hi > Dn — device intends none: passed/failed + residue, stall IN.
+        if (!result.data_in && result.data_length == 0U)
         {
-            prepare_csw(csw_status::failed,
-                        host_len > m_data_length ? host_len - m_data_length : 0U);
+            prepare_csw(result.success ? csw_status::passed : csw_status::failed, host_len);
+            (void)m_endpoints.halt_bulk_in();
+            m_phase = phase::status;
+            return core::error::ok;
+        }
+
+        // Di: Cases (5) Hi > Di, (6) Hi = Di, (7) Hi < Di.
+        m_device_length = result.data_length;
+        if (result.data_length > host_len)
+        {
+            // Case (7): may send up to host_len then phase error.
+            m_data_length = host_len;
+            m_phase_error = true;
+        }
+        else
+        {
+            m_data_length = result.data_length;
         }
         m_data_offset = 0U;
-        m_phase = phase::data_in;
         if (m_data_length == 0U)
         {
-            if (!m_csw_ready)
+            const uint32_t residue = host_len;
+            if (m_phase_error)
             {
-                prepare_csw(result.success ? csw_status::passed : csw_status::failed, host_len);
+                prepare_csw(csw_status::phase_error, 0U);
             }
+            else
+            {
+                prepare_csw(result.success ? csw_status::passed : csw_status::failed, residue);
+            }
+            (void)m_endpoints.halt_bulk_in();
             m_phase = phase::status;
+            return core::error::ok;
         }
+        m_phase = phase::data_in;
         return core::error::ok;
     }
 
-    // Ho: accept data-out then execute.
-    if (host_len > m_data.size())
+    // Ho — host expects Data-Out (§6.7.3). Probe device intent with an empty data buffer.
     {
-        prepare_csw(csw_status::phase_error, host_len);
-        m_phase = phase::status;
-        (void)m_endpoints.halt_bulk_out();
-        return core::error::no_buffer;
+        const scsi_command_result probe = m_scsi.execute(cdb, {});
+        m_command_failed = !probe.success;
+
+        // Case (10) Ho <> Di.
+        if (probe.data_in)
+        {
+            prepare_csw(csw_status::phase_error, 0U);
+            (void)m_endpoints.halt_bulk_out();
+            m_phase = phase::status;
+            return core::error::ok;
+        }
+
+        // Case (9) Ho > Dn.
+        if (probe.data_length == 0U)
+        {
+            prepare_csw(probe.success ? csw_status::passed : csw_status::failed, host_len);
+            (void)m_endpoints.halt_bulk_out();
+            m_phase = phase::status;
+            return core::error::ok;
+        }
+
+        // Do: Cases (11)/(12)/(13).
+        m_device_length = probe.data_length;
+        if (probe.data_length > host_len)
+        {
+            // Case (13): accept up to host_len then phase error.
+            m_phase_error = true;
+            m_data_length = host_len;
+        }
+        else
+        {
+            // Cases (11)/(12): accept host_len (may stall after device length).
+            m_data_length = host_len;
+        }
+        if (m_data_length > m_data.size())
+        {
+            prepare_csw(csw_status::phase_error, 0U);
+            (void)m_endpoints.halt_bulk_out();
+            m_phase = phase::status;
+            return core::error::no_buffer;
+        }
+        m_data_offset = 0U;
+        m_phase = phase::data_out;
+        return core::error::ok;
     }
-    m_data_length = host_len;
-    m_data_offset = 0U;
-    m_phase = phase::data_out;
-    return core::error::ok;
 }
 
 void bot_device::prepare_csw(const csw_status status, const uint32_t residue) noexcept

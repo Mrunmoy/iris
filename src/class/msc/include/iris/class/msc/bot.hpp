@@ -127,12 +127,15 @@ private:
     uint8_t m_interface{0U};
     phase m_phase{phase::idle};
     bool m_needs_reset{false};
+    bool m_phase_error{false};
+    bool m_command_failed{false};
+    bool m_csw_ready{false};
     cbw m_cbw{};
     csw m_csw{};
     std::array<uint8_t, 512U> m_data{};
-    uint32_t m_data_length{0U};
-    uint32_t m_data_offset{0U};
-    bool m_csw_ready{false};
+    uint32_t m_data_length{0U};   ///< Bytes to move on the bulk data pipe this phase.
+    uint32_t m_data_offset{0U};   ///< Bytes already moved.
+    uint32_t m_device_length{0U}; ///< Bytes the SCSI engine intends (may be < host).
 };
 
 } // namespace iris::msc
