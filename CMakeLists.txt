@@ -18,6 +18,7 @@ option(IRIS_BUILD_EXAMPLES "Build example applications" ON)
 option(IRIS_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
 option(IRIS_ENABLE_LINUX_ADAPTER "Build Linux host platform adapters" ON)
 option(IRIS_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
+option(IRIS_ENABLE_BENCHMARK "Fetch Google Benchmark (optional TinyUSB compare) under bench/" OFF)
 option(IRIS_BUILD_USBLAB "Build UsbLab virtual devices and Linux USB/IP interop harness" ON)
 
 set(IRIS_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -75,6 +76,12 @@ iris_tests_enabled(fuzz _fuzz_tests_on)
 if((_fuzz_tests_on OR (IRIS_ENABLE_LIBFUZZER AND NOT CMAKE_CROSSCOMPILING))
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/CMakeLists.txt")
     add_subdirectory(fuzz)
+endif()
+
+iris_tests_enabled(bench _bench_tests_on)
+if((_bench_tests_on OR (IRIS_ENABLE_BENCHMARK AND NOT CMAKE_CROSSCOMPILING))
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/CMakeLists.txt")
+    add_subdirectory(bench)
 endif()
 
 # Static allocation verification and footprint targets for all compiled iris libraries.

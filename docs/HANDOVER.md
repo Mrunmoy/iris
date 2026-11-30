@@ -36,7 +36,10 @@ without losing context.
 **M2 is merged; executing M3 → M9** per [`docs/IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 
 - Branch template in this cloud environment: `cursor/<name>-5a53`.
-- M3 branch: `cursor/m3-host-otg-drivers-5a53` (host enumerator/scheduler/hub, OTG FSM, ChipIdea/DWC2 descriptor + MMIO seams).
-- Subsequent milestones: M4 MSC, M5 CDC/RNDIS, M6 HID/DFU, M7 AV, M8 composite/USB/IP/UsbLab, M9 fuzz/bench/Tier-2.
+- M9 branch: `cursor/m9-hardening-5a53` — fuzz smoke harnesses (`fuzz/`), offline benches
+  (`bench/`), USB 3.2 / xHCI **forward-compat seams only** (no SuperSpeed stack, no xHCI
+  schedule). Journal: [`docs/journal/m9-hardening.md`](journal/m9-hardening.md).
+- Prior milestones on stacked branches: M3 host/OTG/drivers → M8 composite/USB/IP/UsbLab.
 
-See [`docs/AGENT_TASKS.md`](AGENT_TASKS.md) for path ownership and frozen M3 contracts in [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
+See [`docs/AGENT_TASKS.md`](AGENT_TASKS.md) for path ownership and frozen contracts in
+[`docs/ARCHITECTURE.md`](ARCHITECTURE.md).

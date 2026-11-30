@@ -8,6 +8,7 @@ iris_add_test_executable(test_usb
         test_setup_packet.cpp
         test_types.cpp
         test_isoc.cpp
+        test_usb3_seams.cpp
     DEPS
         iris::usb
 )
