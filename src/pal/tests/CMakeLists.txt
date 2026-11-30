@@ -3,6 +3,7 @@
 
 iris_add_test_executable(test_pal
     SOURCES
+        test_sim_bus.cpp
         test_contracts.cpp
         test_manual_clock.cpp
         test_mock_detail.cpp

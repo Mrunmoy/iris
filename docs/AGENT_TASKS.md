@@ -11,3 +11,6 @@ push, or add attribution of any kind; the lead reviews the diff and commits.
 | Core | `src/core/` (except frozen headers) | — | M1 |
 | USB vocabulary | `src/usb/` (except `types.hpp`) | core | M1 |
 | PAL mocks | `src/pal/` (except frozen headers) | core, usb | M1 |
+| Descriptor codecs | `src/usb/` (descriptor files only) | core, usb | M2 |
+| Device stack | `src/device/` (except frozen headers) | core, usb, pal | M2 |
+| Virtual bus | `src/pal/include/iris/pal/sim/`, `src/pal/tests/` (sim tests only) | core, usb, pal | M2 |
