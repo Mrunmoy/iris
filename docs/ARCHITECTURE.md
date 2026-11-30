@@ -39,8 +39,8 @@ parse descriptors.
 |---|---|---|---|
 | `iris::core` | `src/core/` | `error`, `result`, `time`, `byte_order`, `fixed_vector`, `ring_buffer`, `object_pool`, `timer_scheduler`, `event_bus` | M1 |
 | `iris::usb` | `src/usb/` | `types` (speed, transfer type, endpoint address, setup packet), `crc` (CRC5/CRC16), SETUP and descriptor codecs | M1–M2 |
-| `iris::pal` | `src/pal/` | Controller and platform contracts, mock implementations | M1 |
-| `iris::device` | `src/device/` | Device state machine, Ch9 request dispatcher, control pipe | M2 |
+| `iris::pal` | `src/pal/` | Controller and platform contracts, mocks, transfer-level `sim_bus` | M1–M2 |
+| `iris::device` | `src/device/` | Device state machine, Ch9 request dispatcher, control pipe, endpoint table | M2 |
 | `iris::host` | `src/host/` | Enumerator, scheduler, hub driver, transaction translator routing | M3 |
 | `iris::otg` | `src/otg/` | OTG and embedded host state machines | M3 |
 | `iris::class_*` | `src/class/<name>/` | One module per class, device and host roles | M4–M7 |
@@ -64,6 +64,10 @@ the lead's approval and a note in `docs/DESIGN_DECISIONS.md`.
 | `iris/pal/critical_section.hpp`, `logger.hpp` | As in Charon |
 | `iris/device/descriptor_provider.hpp` (M2) | Encoded descriptors and endpoint layout for the device stack |
 | `iris/device/control_handler.hpp` (M2) | Class/vendor control request hook, routed by recipient |
+
+`device_listener` in `iris/device/device_stack.hpp` is intentionally **not** frozen (DD-011,
+DD-012). `iris/usb/ch9.hpp` and `iris/usb/descriptors.hpp` are public vocabulary, not frozen
+contracts: additive constants and codecs are allowed without a design-decision entry.
 
 ### Controller model
 

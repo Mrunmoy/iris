@@ -26,7 +26,9 @@ public:
     // ── descriptors ──────────────────────────────────────────
 
     /// @brief Return the encoded descriptor answering GET_DESCRIPTOR (USB 2.0 §9.4.3).
-    /// @param type Descriptor type (high byte of wValue, Table 9-5).
+    /// @param type Descriptor type (high byte of wValue, Table 9-5). The stack asks for device
+    ///        (1), configuration (2), string (3), device qualifier (6), other-speed
+    ///        configuration (7), and BOS (15). Other types are refused before this call.
     /// @param index Descriptor index (low byte of wValue).
     /// @param language_id wIndex: language ID for string descriptors, otherwise zero.
     /// @param bus_speed Speed the device is operating at; selects full- or high-speed variants
@@ -63,7 +65,10 @@ public:
     [[nodiscard]] virtual bool self_powered(uint8_t configuration_value) const noexcept = 0;
 
     /// @brief Report whether a configuration declares remote wakeup support (bmAttributes D5).
-    /// @param configuration_value Configuration to query.
+    /// @param configuration_value Configuration to query. Zero means "does any configuration of
+    ///        this device declare remote wakeup?", used while the device is in the Address state
+    ///        (no current configuration) for SET/CLEAR_FEATURE(DEVICE_REMOTE_WAKEUP) and
+    ///        GET_STATUS(device).
     [[nodiscard]] virtual bool
     remote_wakeup_supported(uint8_t configuration_value) const noexcept = 0;
 

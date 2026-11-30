@@ -58,3 +58,27 @@ To honour DD-009, a controller reserves an event slot when it accepts a transfer
 left, the device contract has no dedicated code, so `submit_transfer` returns `busy` (the caller
 retries after polling events). The host contract returns `no_buffer`. Revisit if a real driver
 needs to tell the two cases apart.
+
+## DD-011: TEST_MODE enters through `device_listener` until M3
+
+`SET_FEATURE(TEST_MODE)` takes effect after Status (USB-2.0 §9.4.9). The M1
+`device_controller` has no test-mode entry point, so M2 routes the post-status action through
+`device_listener::test_mode_supported` / `enter_test_mode`. M3 adds
+`device_controller::enter_test_mode(uint8_t)` (default `unsupported`) when ChipIdea and DWC2
+need it; the listener keeps only the policy veto.
+
+## DD-012: Class endpoint completions stay on `device_listener` until M4
+
+The device stack is the sole consumer of `poll_event()`. Non-EP0 completions and
+`CLEAR_FEATURE(ENDPOINT_HALT)` notifications are delivered through `device_listener` for M2.
+M4 class drivers (starting with MSC BOT reset recovery) need per-owner hooks; fold
+`on_transfer_complete` and `on_endpoint_halt_cleared` into `control_handler` (or a sibling)
+then, with the listener as fallback. Additive defaults keep this reversible.
+
+## DD-013: The device stack owns Halt feature state
+
+`device_controller` has no halt-query API. The stack tracks Halt for `GET_STATUS(endpoint)`,
+marks an endpoint halted when a completion reports `stalled`, and exposes
+`halt_endpoint` / `clear_endpoint_halt` / `endpoint_halted`. Class drivers must use those
+entry points rather than calling the controller directly, or `GET_STATUS` will disagree with
+the wire.
