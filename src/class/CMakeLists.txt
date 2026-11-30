@@ -4,3 +4,5 @@
 add_subdirectory(msc)
 add_subdirectory(cdc)
 add_subdirectory(rndis)
+add_subdirectory(hid)
+add_subdirectory(dfu)
