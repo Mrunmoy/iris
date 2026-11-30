@@ -308,6 +308,15 @@ void device_stack_core::on_transfer_complete(const pal::dcd_event& event) noexce
         {
             slot->halted = true;
         }
+        // DD-012: prefer the interface owner; fall back to the application listener.
+        if (slot != nullptr)
+        {
+            if (control_handler* const owner = interface_handler(slot->interface_number);
+                owner != nullptr)
+            {
+                owner->on_transfer_complete(event);
+            }
+        }
         if (m_listener != nullptr)
         {
             m_listener->on_transfer_complete(event);

@@ -67,13 +67,14 @@ veto and the hardware entry through `device_listener`. M3 adds
 `device_listener::test_mode_supported` before accepting the request; after Status it calls
 `device_controller::enter_test_mode` and may still notify the listener for application hooks.
 
-## DD-012: Class endpoint completions stay on `device_listener` until M4
+## DD-012: Class endpoint completions folded into `control_handler` (M4)
 
 The device stack is the sole consumer of `poll_event()`. Non-EP0 completions and
-`CLEAR_FEATURE(ENDPOINT_HALT)` notifications are delivered through `device_listener` for M2.
-M4 class drivers (starting with MSC BOT reset recovery) need per-owner hooks; fold
-`on_transfer_complete` and `on_endpoint_halt_cleared` into `control_handler` (or a sibling)
-then, with the listener as fallback. Additive defaults keep this reversible.
+`CLEAR_FEATURE(ENDPOINT_HALT)` notifications are delivered first to the
+`control_handler` that owns the endpoint's interface (via the endpoint table's
+`interface_number`), then to `device_listener` as a compatibility fallback. Folded
+in M4 for MSC BOT reset recovery; additive defaults on `control_handler` keep
+existing listeners working.
 
 ## DD-013: The device stack owns Halt feature state
 

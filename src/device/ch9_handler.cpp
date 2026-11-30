@@ -385,6 +385,11 @@ core::error device_stack_core::change_endpoint_feature(const usb::setup_packet& 
         return err;
     }
     slot->halted = false;
+    // DD-012: notify the interface owner first, then the application listener.
+    if (control_handler* const owner = interface_handler(slot->interface_number); owner != nullptr)
+    {
+        owner->on_endpoint_halt_cleared(address.value());
+    }
     if (m_listener != nullptr)
     {
         m_listener->on_endpoint_halt_cleared(address.value());
