@@ -326,4 +326,36 @@ private:
 /// @note Stateless and reentrant. Does not validate interface-wide endpoint associations.
 [[nodiscard]] core::error validate_endpoint(const endpoint_descriptor& endpoint,
                                             speed bus_speed) noexcept;
+// ── raw descriptor walking ───────────────────────────────────
+/// @brief Bounded walker for raw descriptor bodies without a configuration header.
+class descriptor_walker
+{
+public:
+    /// @brief Select the bounded body to walk.
+    /// @param bytes Raw descriptors; caller retains storage.
+    explicit descriptor_walker(std::span<const uint8_t> bytes) noexcept
+        : m_bytes(bytes)
+    {
+    }
+    /// @brief Read one structurally complete descriptor.
+    /// @return Descriptor, not_found at end, or malformed for invalid lengths.
+    [[nodiscard]] core::result<std::span<const uint8_t>> next() noexcept
+    {
+        if (m_bytes.empty())
+        {
+            return core::error::not_found;
+        }
+        if (m_bytes.size() < 2U || m_bytes[0] < 2U || m_bytes[0] > m_bytes.size())
+        {
+            return core::error::malformed;
+        }
+        const std::span<const uint8_t> out = m_bytes.first(m_bytes[0]);
+        m_bytes = m_bytes.subspan(out.size());
+        return out;
+    }
+
+private:
+    std::span<const uint8_t> m_bytes;
+};
+
 } // namespace iris::usb
