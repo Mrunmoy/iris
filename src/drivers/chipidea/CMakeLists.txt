@@ -5,7 +5,9 @@ iris_add_module(iris_chipidea
     ALIAS iris::chipidea
     SOURCES
         ehci_mmio.cpp
-    PUBLIC_DEPS iris::core
+        chipidea_hcd.cpp
+        chipidea_dcd.cpp
+    PUBLIC_DEPS iris::core iris::pal iris::usb
 )
 
 iris_add_tests(chipidea)
