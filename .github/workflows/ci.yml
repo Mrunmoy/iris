@@ -19,16 +19,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-format
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang clang-format
 
       - name: Check formatting
         run: |
           DIRS="src"
-          for d in examples fuzz benchmarks usblab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+          for d in examples fuzz bench benchmarks usblab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
-      - name: Check no relative includes
-        run: "! grep -rn '#include.*\\.\\.' src/"
+      - name: Check no relative includes or silenced errors
+        run: |
+          ! grep -rn '#include.*\.\.' src/ fuzz/ bench/ usblab/ tests/
+          ! grep -rn '(void)' src/ fuzz/ bench/ usblab/ tests/
 
       - name: Configure and test (host-debug)
         run: |
@@ -46,17 +48,20 @@ jobs:
         run: |
           cmake -S . -B build/no-tests -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DIRIS_BUILD_TESTS=OFF
           cmake --build build/no-tests
-          if cmake --build build/no-tests --target help | grep -q iris_verify_no_alloc; then
-            cmake --build build/no-tests --target iris_verify_no_alloc
-            cmake --build build/no-tests --target iris_report_footprint
-          else
-            echo "No static iris libraries yet; skipping no-alloc check."
-          fi
+          cmake --build build/no-tests --target iris_verify_no_alloc
+          cmake --build build/no-tests --target iris_report_footprint
 
-      - name: Cross-compile ARM Cortex-M4F and Cortex-A9
+      - name: Build Clang libFuzzer targets
+        run: |
+          cmake -S . -B build/clang-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug -DIRIS_BUILD_TESTS=ON -DIRIS_ENABLE_LIBFUZZER=ON
+          cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_bot_cbw fuzz_ncm_ntb fuzz_rndis fuzz_hid_report fuzz_uac_uvc fuzz_usbip
+
+      - name: Cross-compile ARM Cortex-M4F and Cortex-A9 (no-alloc + footprint)
         run: |
           sudo apt-get install -y gcc-arm-none-eabi
           for preset in arm-cortex-m4 arm-cortex-a9; do
             cmake --preset "$preset"
             cmake --build --preset "$preset"
+            cmake --build --preset "$preset" --target iris_verify_no_alloc
+            cmake --build --preset "$preset" --target iris_report_footprint
           done

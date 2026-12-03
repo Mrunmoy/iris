@@ -1,6 +1,6 @@
 # Iris USB Specification Manifest
 
-Generated: `2026-11-29T21:42:31Z` by `tools/fetch_specs.py`.
+Generated: `2026-11-30T10:36:39Z` by `tools/fetch_specs.py`.
 
 Accepted documents use official sources, except USB-1.1, which uses an archived capture of the official USB-IF URL. Provenance describes the recorded acquisition URL, not independent authentication of cached bytes. Third-party mirrors are excluded from acquisition and listed separately. Structural checks and SHA-256 checksums do not establish provenance. Revision and publication-date text describe the primary local document, not the archive release date.
 
