@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/iris/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/iris/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-59.7%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-99.6%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,7 +14,22 @@ Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack design
 - **Zero dynamic allocation:** No heap usage anywhere in `iris` protocol libraries, verified automatically in CI for x86_64, ARM Cortex-M4F, and ARM Cortex-A9 via ELF symbol-table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror` across GCC, Clang, and `arm-none-eabi-g++`.
 - **Zero hidden globals & SOLID architecture:** Caller-owned static containers and state machines (`0 B` library `.data + .bss`), dependency-injected PAL interfaces (`device_controller`, `host_controller`, `monotonic_clock`, `critical_section`, `logger`), and explicit `[[nodiscard]]` error propagation (zero silenced `(void)` casts).
-- **Specification-Driven TDD, Conformance & Fuzzing:** **1,002** automated unit, end-to-end `sim_bus` integration, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan, plus 8 Clang libFuzzer targets with parser-library coverage instrumentation.
+- **Specification-Driven TDD, Conformance & Fuzzing:** **1,130** automated unit, end-to-end `sim_bus` Host ↔ Device integration, register-level hardware driver DMA emulation, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan, plus 8 Clang libFuzzer targets with parser-library coverage instrumentation.
+
+## Device & Host Capability Matrix
+
+| Peripheral / Role | Iris as USB Device | Iris as USB Host | Notes |
+| :--- | :---: | :---: | :--- |
+| **USB Hubs** | — | **Yes** (`hub_host`) | Hub descriptor, port power/reset, status-change Interrupt IN, downstream device enumeration |
+| **Keyboards, Mice & Generic HID** | **Yes** (`hid_device`, Boot + Report) | **Yes** (`hid_host`) | Boot Keyboard + LEDs, Boot Mouse, full HID Report Parser, HUT 1.7 constants |
+| **USB Flash Drives / Mass Storage** | **Yes** (`bot_device`, `uasp_device`) | **Yes** (`msc_host`) | 13-case BOT, all 6 UASP IUs + 4-pipe 8-tag engine, SCSI SBC/VPD/LBA64/UNMAP |
+| **USB Ethernet Adapters** | **Yes** (`ecm`, `ncm`, `eem`, `rndis`) | **Yes** (`ecm_host`, `ncm_host`, `rndis_host`) | IEEE 802.3 framing, NTB16/NTB32, RNDIS OID/PACKET_MSG, `bridge::network_interface` |
+| **USB Serial / Virtual COM** | **Yes** (`acm_device`) | **Yes** (`acm_host`) | Line coding, DTR/RTS, break, `SERIAL_STATE` notifications |
+| **USB Audio (Mic & Speaker)** | **Yes** (`uac_device`, UAC 1.0/2.0, MIDI 1.0) | **Yes** (`uac_host`) | Full-duplex Speaker OUT + Mic IN isochronous PCM streaming, Mute/Volume/Clock controls |
+| **USB Cameras (UVC)** | **Yes** (`uvc_device`, UVC 1.1/1.5) | **Yes** (`uvc_host`) | Probe/Commit negotiation, frame packetizer (FID/EOF/PTS/SCR) ↔ isochronous frame reassembler |
+| **Firmware Upgrade (DFU 1.1)** | **Yes** (`dfu_device`) | — | All 11 states & 7 requests, power-loss-safe validity tracking |
+| **USB Hardware Controllers** | **ChipIdea CI13xxx**, **Synopsys DWC2** | **ChipIdea EHCI**, **Synopsys DWC2** | Full `pal::device_controller` & `pal::host_controller` drivers with register-level DMA emulation |
+| **USB Wi-Fi Dongles** | Out of scope | Out of scope | No standard USB-IF Wi-Fi class; requires vendor protocols, 802.11 MAC/supplicant, and firmware blobs |
 
 ## Performance & Footprint Snapshot
 
@@ -22,8 +37,8 @@ Full per-archive ARM tables, caller-owned bounds, and benchmark methodology live
 
 | Metric | Measured Result | Notes |
 | :--- | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 15 libraries) | **61,156 B (59.7 KiB)** | Measured via `arm-none-eabi-size` |
-| **ARM Cortex-A9 Flash** (`-Os`, 15 libraries) | **97,384 B (95.1 KiB)** | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, all 15 libraries) | **102,013 B (99.6 KiB)** | Full Device + Host + ChipIdea/DWC2 + UASP + all classes |
+| **ARM Cortex-A9 Flash** (`-Os`, all 15 libraries) | **159,655 B (155.9 KiB)** | Measured via `arm-none-eabi-size` |
 | **Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Verified on x86_64, Cortex-M4F, Cortex-A9 |
 | **Dynamic Alloc / Exceptions / RTTI** | **0 symbols** | Verified across all 15 static archives |
 | **SETUP Packet Decode** (`-O3`, x86_64) | **2.88 ns/op** | ~347 M ops/s |
@@ -38,12 +53,12 @@ Full per-archive ARM tables, caller-owned bounds, and benchmark methodology live
 
 ```mermaid
 flowchart TD
-    classes["Class Drivers (MSC BOT+SCSI, CDC ACM/ECM/NCM/EEM, RNDIS, HID+HUT, DFU 1.1, UAC 1.0/2.0+MIDI, UVC 1.1/1.5)"]
+    classes["Symmetric Device & Host Class Drivers (MSC BOT+UASP+SCSI, CDC ACM/ECM/NCM/EEM, RNDIS, HID+HUT, DFU 1.1, UAC 1.0/2.0+MIDI, UVC 1.1/1.5)"]
     composite["Composite / IAD Builder & Provider + USB/IP Server + Network Bridge"]
-    roles["Device Stack (Ch.9 FSM + EP0 Pipe) | Host Stack (Enumerator, Hub, Scheduler) | OTG 2.0 FSM"]
+    roles["Device Stack (Ch.9 FSM + EP0 Pipe) | Host Stack (Enumerator, Hub Host, Scheduler, DD-014 Dispatch) | OTG 2.0 FSM"]
     usb["USB Core (PID/Token/SOF/PING, CRC5/CRC16, SETUP, Descriptors, Isochronous, USB 3.2 Seams)"]
-    drivers["Controller Seams (ChipIdea/EHCI, Synopsys DWC2, xHCI Forward-Compat)"]
-    pal["PAL (device_controller, host_controller, monotonic_clock, sim_bus, mocks)"]
+    drivers["Hardware Controller Drivers (ChipIdea EHCI/CI13xxx HCD+DCD, Synopsys DWC2 HCD+DCD, xHCI Forward-Compat)"]
+    pal["PAL (device_controller, host_controller, monotonic_clock, sim_bus w/ Isochronous, mocks)"]
     core["Core (error, result, byte_order, fixed_vector, ring_buffer, object_pool, event_bus, timer_scheduler)"]
 
     classes --> composite --> roles --> usb --> core
@@ -59,7 +74,7 @@ Enter the reproducible Nix dev shell (provides `gcc`, `clang`, `cmake`, `ninja`,
 nix develop
 ```
 
-Build and run all **1,002** tests (Debug and ASan + UBSan):
+Build and run all **1,130** tests (Debug and ASan + UBSan):
 
 ```bash
 cmake --preset host-debug && cmake --build --preset host-debug && ctest --preset host-debug --output-on-failure
@@ -90,7 +105,7 @@ Build and run coverage-guided Clang libFuzzer campaigns (all 8 untrusted wire pa
 ```bash
 cmake -S . -B build/clang-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug -DIRIS_ENABLE_LIBFUZZER=ON
 cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_bot_cbw fuzz_ncm_ntb fuzz_rndis fuzz_hid_report fuzz_uac_uvc fuzz_usbip
-./build/clang-fuzz/fuzz/fuzz_ncm_ntb -runs=50000 -max_len=512
+./build/clang-fuzz/fuzz/fuzz_bot_cbw -runs=50000 -max_len=512
 ```
 
 ## Authoritative Specification Corpus
@@ -98,8 +113,8 @@ cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_
 Raw specification PDFs are kept locally in `references/` (gitignored to respect copyright and redistribution terms) and indexed in [`docs/SPEC_MANIFEST.md`](docs/SPEC_MANIFEST.md) (**73 verified packages, 335 local files**) and [`docs/SPEC_TRACEABILITY.md`](docs/SPEC_TRACEABILITY.md):
 
 - **Core USB 2.0 & ECNs:** USB 2.0 Specification, IAD ECN, LPM ECN, Unicode ECN, TEST_MODE ECN, OTG & Embedded Host 2.0 v1.1a, USB CRC Implementation Notes.
-- **Host Controllers:** Intel EHCI 1.0, Intel xHCI 1.2b (forward-compat seams).
-- **Mass Storage:** USB MSC Overview 1.4, Bulk-Only Transport (BOT) 1.0, MSC Bootability 1.0, UASP 1.0 (Pipe Usage; IU codecs gated on INCITS 471), T10 SCSI Opcodes & ASC/ASCQ.
+- **Host & Device Controllers:** Intel EHCI 1.0, Intel xHCI 1.2b (forward-compat seams); Xilinx UG585, ST RM0090/RM0433, and upstream Linux `chipidea`/`dwc2` references per [DD-016](docs/DESIGN_DECISIONS.md).
+- **Mass Storage:** USB MSC Overview 1.4, Bulk-Only Transport (BOT) 1.0, MSC Bootability 1.0, UASP 1.0, T10 SCSI Opcodes & ASC/ASCQ (UASP IUs and SBC/VPD/LBA64/UNMAP extras cross-checked against upstream Linux `uas.h`/`scsi_proto.h`/`f_tcm.c`/`target_core_spc.c`/`target_core_sbc.c` per [DD-016](docs/DESIGN_DECISIONS.md)).
 - **Networking & Serial:** USB CDC 1.20 (Core, PSTN/ACM, ECM), CDC NCM 1.0 + Errata & 1.1, CDC EEM 1.0, Microsoft MS-RNDIS.
 - **Human Interface & Firmware:** USB HID 1.11, HID Usage Tables (HUT) 1.7, USB DFU 1.1.
 - **Audio & Video:** USB Audio Class 1.0 & 2.0 (+ Audio Formats 1.0/2.0), USB-MIDI 1.0, USB Video Class 1.1 & 1.5 (+ Uncompressed & MJPEG payloads).
@@ -111,7 +126,7 @@ Raw specification PDFs are kept locally in `references/` (gitignored to respect 
 - [Specification Manifest](docs/SPEC_MANIFEST.md)
 - [Performance Report & ARM Footprint](docs/PERFORMANCE_REPORT.md) & [Static Memory Budget](docs/MEMORY_BUDGET.md)
 - [Security Review & Fuzzing Coverage](docs/SECURITY_REVIEW.md)
-- [Known Limitations & Normative Blockers](docs/KNOWN_LIMITATIONS.md)
+- [Known Limitations & Specification Provenance](docs/KNOWN_LIMITATIONS.md)
 - [Architecture](docs/ARCHITECTURE.md), [Design Decisions](docs/DESIGN_DECISIONS.md), & [Coding Standard](docs/CODING_STANDARD.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md), [Progress](docs/PROGRESS.md), & [Test Strategy](docs/TEST_STRATEGY.md)
 
