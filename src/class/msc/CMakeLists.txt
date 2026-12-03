@@ -7,7 +7,8 @@ iris_add_module(iris_msc
         bot.cpp
         scsi_block.cpp
         uasp.cpp
-    PUBLIC_DEPS iris::core iris::usb iris::device
+        msc_host.cpp
+    PUBLIC_DEPS iris::core iris::usb iris::device iris::host
 )
 
 iris_add_tests(msc)
