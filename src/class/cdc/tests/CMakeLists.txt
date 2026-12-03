@@ -25,3 +25,8 @@ iris_add_test_executable(test_cdc_eem
     SOURCES test_cdc_eem.cpp
     DEPS iris::cdc
 )
+
+iris_add_test_executable(test_cdc_host_integration
+    SOURCES test_cdc_host_integration.cpp
+    DEPS iris::cdc
+)
