@@ -9,6 +9,7 @@
 
 #include "iris/core/error.hpp"
 #include "iris/core/result.hpp"
+#include "iris/pal/device_controller.hpp"
 #include "iris/usb/types.hpp"
 
 #include <cstddef>
@@ -57,6 +58,16 @@ public:
     {
         return core::error::ok;
     }
+
+    /// @brief A transfer on an endpoint owned by this handler completed (DD-012).
+    /// @param event The transfer_complete event as reported by the controller.
+    /// @note The device stack calls the owning handler first, then @ref device_listener.
+    virtual void on_transfer_complete(const pal::dcd_event& /*event*/) noexcept {}
+
+    /// @brief CLEAR_FEATURE(ENDPOINT_HALT) reset an endpoint this handler owns (DD-012).
+    /// @param address Endpoint whose halt was cleared.
+    /// @note The device stack calls the owning handler first, then @ref device_listener.
+    virtual void on_endpoint_halt_cleared(usb::endpoint_address /*address*/) noexcept {}
 
 protected:
     ~control_handler() noexcept = default;

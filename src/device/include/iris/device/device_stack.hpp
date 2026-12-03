@@ -8,6 +8,7 @@
 
 #include "iris/core/error.hpp"
 #include "iris/core/result.hpp"
+#include "iris/core/ring_buffer.hpp"
 #include "iris/device/control_handler.hpp"
 #include "iris/device/control_pipe.hpp"
 #include "iris/device/descriptor_provider.hpp"
@@ -26,9 +27,10 @@ namespace iris::device
 /// @brief Optional application hook for events the Chapter 9 layer does not consume itself.
 /// @note Every method has a no-op default. Called from @ref device_stack_core::poll, and also
 ///       from @ref device_stack_core::start / @ref device_stack_core::stop for state changes.
-/// @note Temporary (DD-011, DD-012): non-EP0 completions, halt-cleared notifications, and
-///       TEST_MODE entry live here for M2. M3 adds `device_controller::enter_test_mode`; M4
-///       moves class-endpoint completions and halt-cleared onto the owning control_handler.
+/// @note DD-011: TEST_MODE policy veto and optional application notification live here;
+///       hardware entry is `device_controller::enter_test_mode`. DD-012: non-EP0 completions
+///       and halt-cleared notifications go to the owning @ref control_handler first; this
+///       listener remains a compatibility fallback.
 class device_listener
 {
 public:
@@ -40,7 +42,7 @@ public:
 
     /// @brief A transfer on a non-zero endpoint completed; returns buffer ownership (DD-009).
     /// @param event The transfer_complete event as reported by the controller.
-    /// @note Temporary until M4 routes completions to the owning control_handler (DD-012).
+    /// @note Compatibility fallback after the owning @ref control_handler (DD-012).
     virtual void on_transfer_complete(const pal::dcd_event& /*event*/) noexcept {}
 
     /// @brief Start of frame.
@@ -49,7 +51,7 @@ public:
 
     /// @brief CLEAR_FEATURE(ENDPOINT_HALT) reset an endpoint's halt and data toggle (§9.4.5).
     /// @param address Endpoint whose halt was cleared.
-    /// @note Temporary until M4 folds this into the owning control_handler (DD-012).
+    /// @note Compatibility fallback after the owning @ref control_handler (DD-012).
     virtual void on_endpoint_halt_cleared(usb::endpoint_address /*address*/) noexcept {}
 
     // ── test mode ────────────────────────────────────────────
@@ -57,7 +59,7 @@ public:
     /// @brief Report whether SET_FEATURE(TEST_MODE) with @p selector can be honoured.
     /// @param selector Test selector (Table 9-7 / TEST_MODE ECN), from wIndex[15:8].
     /// @return true to accept the request; false makes the stack STALL it.
-    /// @note Temporary until M3 adds device_controller::enter_test_mode (DD-011).
+    /// @note Policy veto only; hardware entry is `device_controller::enter_test_mode` (DD-011).
     [[nodiscard]] virtual bool test_mode_supported(uint8_t /*selector*/) const noexcept
     {
         return false;
@@ -65,7 +67,7 @@ public:
 
     /// @brief Put the upstream port into test mode; called after the Status stage (§9.4.9).
     /// @param selector Accepted test selector.
-    /// @note Temporary until M3 adds device_controller::enter_test_mode (DD-011).
+    /// @note Optional application notification after controller entry (DD-011).
     virtual void enter_test_mode(uint8_t /*selector*/) noexcept {}
 
 protected:
@@ -143,6 +145,17 @@ public:
     /// @brief Install or remove (nullptr) the application listener.
     /// @param listener Listener; must outlive the stack or be removed first.
     void set_listener(device_listener* listener) noexcept;
+
+    struct queued_event
+    {
+        pal::dcd_event event{};
+        control_handler* owner{nullptr};
+        device_listener* listener{nullptr};
+        bool completion{false};
+    };
+    core::ring_buffer<queued_event, 512U> m_closed_events{};
+    bool m_close_barrier{false};
+    void capture_close_events() noexcept;
 
     // ── events ───────────────────────────────────────────────
 
@@ -239,6 +252,7 @@ private:
     {
         bool open{false};
         bool halted{false};
+        bool quarantined{false};
         uint8_t interface_number{0U};
     };
 

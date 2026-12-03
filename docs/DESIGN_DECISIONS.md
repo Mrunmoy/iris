@@ -59,21 +59,22 @@ left, the device contract has no dedicated code, so `submit_transfer` returns `b
 retries after polling events). The host contract returns `no_buffer`. Revisit if a real driver
 needs to tell the two cases apart.
 
-## DD-011: TEST_MODE enters through `device_listener` until M3
+## DD-011: TEST_MODE policy on listener, entry on `device_controller`
 
-`SET_FEATURE(TEST_MODE)` takes effect after Status (USB-2.0 §9.4.9). The M1
-`device_controller` has no test-mode entry point, so M2 routes the post-status action through
-`device_listener::test_mode_supported` / `enter_test_mode`. M3 adds
-`device_controller::enter_test_mode(uint8_t)` (default `unsupported`) when ChipIdea and DWC2
-need it; the listener keeps only the policy veto.
+`SET_FEATURE(TEST_MODE)` takes effect after Status (USB-2.0 §9.4.9). M2 routed both the policy
+veto and the hardware entry through `device_listener`. M3 adds
+`device_controller::enter_test_mode(uint8_t)` (default `unsupported`). The stack still asks
+`device_listener::test_mode_supported` before accepting the request; after Status it calls
+`device_controller::enter_test_mode` and may still notify the listener for application hooks.
 
-## DD-012: Class endpoint completions stay on `device_listener` until M4
+## DD-012: Class endpoint completions folded into `control_handler` (M4)
 
 The device stack is the sole consumer of `poll_event()`. Non-EP0 completions and
-`CLEAR_FEATURE(ENDPOINT_HALT)` notifications are delivered through `device_listener` for M2.
-M4 class drivers (starting with MSC BOT reset recovery) need per-owner hooks; fold
-`on_transfer_complete` and `on_endpoint_halt_cleared` into `control_handler` (or a sibling)
-then, with the listener as fallback. Additive defaults keep this reversible.
+`CLEAR_FEATURE(ENDPOINT_HALT)` notifications are delivered first to the
+`control_handler` that owns the endpoint's interface (via the endpoint table's
+`interface_number`), then to `device_listener` as a compatibility fallback. Folded
+in M4 for MSC BOT reset recovery; additive defaults on `control_handler` keep
+existing listeners working.
 
 ## DD-013: The device stack owns Halt feature state
 

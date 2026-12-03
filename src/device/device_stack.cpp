@@ -137,9 +137,45 @@ void device_stack_core::set_listener(device_listener* const listener) noexcept
 core::error device_stack_core::poll() noexcept
 {
     m_poll_error = core::error::ok;
-    pal::dcd_event event{};
-    for (size_t i = 0U; i < k_max_events_per_poll && m_controller.poll_event(event); ++i)
+    for (size_t i = 0U; i < k_max_events_per_poll; ++i)
     {
+        queued_event queued{};
+        if (m_closed_events.pop(queued))
+        {
+            if (queued.completion)
+            {
+                if (queued.owner != nullptr)
+                {
+                    queued.owner->on_transfer_complete(queued.event);
+                }
+                else if (queued.listener != nullptr)
+                {
+                    queued.listener->on_transfer_complete(queued.event);
+                }
+            }
+            else
+            {
+                handle_event(queued.event);
+            }
+            continue;
+        }
+        if (m_close_barrier)
+        {
+            capture_close_events();
+            if (!m_closed_events.empty())
+            {
+                continue;
+            }
+            if (m_close_barrier)
+            {
+                break;
+            }
+        }
+        pal::dcd_event event{};
+        if (!m_controller.poll_event(event))
+        {
+            break;
+        }
         handle_event(event);
     }
     return m_poll_error;
@@ -308,6 +344,16 @@ void device_stack_core::on_transfer_complete(const pal::dcd_event& event) noexce
         {
             slot->halted = true;
         }
+        // DD-012: prefer the interface owner; fall back to the application listener.
+        if (slot != nullptr)
+        {
+            if (control_handler* const owner = interface_handler(slot->interface_number);
+                owner != nullptr)
+            {
+                owner->on_transfer_complete(event);
+                return;
+            }
+        }
         if (m_listener != nullptr)
         {
             m_listener->on_transfer_complete(event);
@@ -443,12 +489,17 @@ void device_stack_core::on_status_complete() noexcept
             set_state(m_address == 0U ? device_state::default_ : device_state::address);
             break;
         case post_status_action::test_mode:
+        {
             // §9.4.9 (p.258): the port enters test mode only after the Status stage.
-            if (m_listener != nullptr)
+            // DD-011: hardware entry is on device_controller; listener remains an app hook.
+            const core::error test_error = m_controller.enter_test_mode(m_post_status_value);
+            note(test_error);
+            if (test_error == core::error::ok && m_listener != nullptr)
             {
                 m_listener->enter_test_mode(m_post_status_value);
             }
             break;
+        }
         case post_status_action::none: break;
     }
 }
@@ -621,6 +672,10 @@ core::error device_stack_core::open_interface(const uint8_t interface_number,
         {
             err = core::error::invalid_argument;
         }
+        else if (m_endpoints[slot_index(config.address)].quarantined)
+        {
+            err = core::error::invalid_state;
+        }
         else if (m_endpoints[slot_index(config.address)].open)
         {
             // §9.6.3 (p.265): an endpoint is not shared among interfaces of one configuration.
@@ -628,7 +683,7 @@ core::error device_stack_core::open_interface(const uint8_t interface_number,
         }
         else
         {
-            err = m_controller.open_endpoint(config);
+            err = m_close_barrier ? core::error::busy : m_controller.open_endpoint(config);
         }
         if (err != core::error::ok)
         {
@@ -676,7 +731,50 @@ void device_stack_core::close_slot(const size_t index) noexcept
     {
         note(err);
     }
-    m_endpoints[index] = endpoint_slot{};
+    if (err != core::error::ok && err != core::error::not_found)
+    {
+        m_endpoints[index].open = false;
+        m_endpoints[index].quarantined = true;
+        return;
+    }
+    // Closing returns hardware ownership. Snapshot queued completion destinations before
+    // reopening the address for another interface (DD-012 registration barrier).
+    capture_close_events();
+    m_endpoints[index].open = false;
+    m_endpoints[index].halted = false;
 }
 
+void device_stack_core::capture_close_events() noexcept
+{
+    m_close_barrier = true;
+    for (size_t i = 0U; i < 512U; ++i)
+    {
+        if (m_closed_events.full())
+        {
+            return;
+        }
+        pal::dcd_event event{};
+        if (!m_controller.poll_event(event))
+        {
+            m_close_barrier = false;
+            return;
+        }
+        queued_event queued{};
+        queued.event = event;
+        queued.completion =
+            event.type == pal::dcd_event_type::transfer_complete && event.endpoint.number() != 0U;
+        if (queued.completion)
+        {
+            const endpoint_slot* slot = &m_endpoints[slot_index(event.endpoint)];
+            queued.owner = slot == nullptr ? nullptr : interface_handler(slot->interface_number);
+            queued.listener = m_listener;
+        }
+        const core::error err = m_closed_events.push(queued);
+        if (err != core::error::ok)
+        {
+            note(err);
+            return;
+        }
+    }
+}
 } // namespace iris::device
