@@ -173,11 +173,11 @@ core::error dwc2_dcd::open_endpoint(const pal::dcd_endpoint_config& config) noex
     // Default profile uses 1024 words: RX 512, EP0 TX 64, remaining TX 448.
     if (config.address.dir() == usb::direction::in)
     {
-        const uint16_t depth =
-            static_cast<uint16_t>(std::max(16U, (static_cast<uint32_t>(config.max_packet_size) *
-                                                     config.transactions_per_microframe +
-                                                 3U) /
-                                                    4U));
+        const uint16_t depth = static_cast<uint16_t>(std::max<uint32_t>(
+            16U,
+            (static_cast<uint32_t>(config.max_packet_size) * config.transactions_per_microframe +
+             3U) /
+                4U));
         uint16_t start = 576U;
         bool allocated = false;
         for (uint16_t candidate = 576U; candidate + depth <= 1024U; ++candidate)
