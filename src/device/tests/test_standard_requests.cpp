@@ -208,9 +208,8 @@ TEST_F(standard, test_mode_in_default_enters_after_status_stage)
     ASSERT_TRUE(dcd.has_pending(k_ep0_in));
     EXPECT_TRUE(listener.test_modes.empty());
     ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U), error::ok);
-    poll();
-    ASSERT_EQ(listener.test_modes.size(), 1U);
-    EXPECT_EQ(listener.test_modes[0], 0x01U);
+    EXPECT_EQ(stack.poll(), error::unsupported);
+    EXPECT_TRUE(listener.test_modes.empty());
 }
 
 TEST_F(standard, test_mode_accepted_in_address_and_configured)
@@ -218,12 +217,10 @@ TEST_F(standard, test_mode_accepted_in_address_and_configured)
     recording_listener listener{};
     stack.set_listener(&listener);
     to_address();
-    no_data(k_out_device, k_set_feature, k_test_mode, 0x0200U);
+    no_data(k_out_device, k_set_feature, k_test_mode, 0x0200U, error::unsupported);
     no_data(k_out_device, k_set_configuration, 1U, 0U);
-    no_data(k_out_device, k_set_feature, k_test_mode, 0x0500U);
-    ASSERT_EQ(listener.test_modes.size(), 2U);
-    EXPECT_EQ(listener.test_modes[0], 0x02U);
-    EXPECT_EQ(listener.test_modes[1], 0x05U);
+    no_data(k_out_device, k_set_feature, k_test_mode, 0x0500U, error::unsupported);
+    EXPECT_TRUE(listener.test_modes.empty());
 }
 
 TEST_F(standard, test_mode_vendor_selector_is_offered_to_listener)
@@ -231,9 +228,8 @@ TEST_F(standard, test_mode_vendor_selector_is_offered_to_listener)
     recording_listener listener{};
     stack.set_listener(&listener);
     to_default();
-    no_data(k_out_device, k_set_feature, k_test_mode, 0xC000U);
-    ASSERT_EQ(listener.test_modes.size(), 1U);
-    EXPECT_EQ(listener.test_modes[0], 0xC0U);
+    no_data(k_out_device, k_set_feature, k_test_mode, 0xC000U, error::unsupported);
+    EXPECT_TRUE(listener.test_modes.empty());
 }
 
 TEST_F(standard, test_mode_otg_eh_selectors_are_offered_to_listener)
@@ -242,11 +238,9 @@ TEST_F(standard, test_mode_otg_eh_selectors_are_offered_to_listener)
     recording_listener listener{};
     stack.set_listener(&listener);
     to_default();
-    no_data(k_out_device, k_set_feature, k_test_mode, 0x0600U);
-    no_data(k_out_device, k_set_feature, k_test_mode, 0x0700U);
-    ASSERT_EQ(listener.test_modes.size(), 2U);
-    EXPECT_EQ(listener.test_modes[0], 0x06U);
-    EXPECT_EQ(listener.test_modes[1], 0x07U);
+    no_data(k_out_device, k_set_feature, k_test_mode, 0x0600U, error::unsupported);
+    no_data(k_out_device, k_set_feature, k_test_mode, 0x0700U, error::unsupported);
+    EXPECT_TRUE(listener.test_modes.empty());
 }
 
 TEST_F(standard, test_mode_reserved_selectors_are_request_error)
@@ -1122,6 +1116,92 @@ TEST_F(standard, reserved_and_undefined_request_codes_are_request_error)
         expect_stall(k_out_device, code, 0U, 0U, 0U);
         expect_stall(k_out_endpoint, code, 0U, k_ep1_in.raw(), 0U);
     }
+}
+
+// ── DD-011 controller result propagation ───────────────────────
+class test_mode_controller final : public pal::device_controller
+{
+public:
+    error init() noexcept override
+    {
+        return inner.init();
+    }
+    error connect() noexcept override
+    {
+        return inner.connect();
+    }
+    error disconnect() noexcept override
+    {
+        return inner.disconnect();
+    }
+    pal::dcd_capabilities capabilities() const noexcept override
+    {
+        return inner.capabilities();
+    }
+    error set_address(uint8_t value) noexcept override
+    {
+        return inner.set_address(value);
+    }
+    error open_endpoint(const pal::dcd_endpoint_config& config) noexcept override
+    {
+        return inner.open_endpoint(config);
+    }
+    error close_endpoint(endpoint_address endpoint) noexcept override
+    {
+        return inner.close_endpoint(endpoint);
+    }
+    error submit_transfer(endpoint_address endpoint, std::span<uint8_t> bytes) noexcept override
+    {
+        return inner.submit_transfer(endpoint, bytes);
+    }
+    error stall_endpoint(endpoint_address endpoint) noexcept override
+    {
+        return inner.stall_endpoint(endpoint);
+    }
+    error clear_stall(endpoint_address endpoint) noexcept override
+    {
+        return inner.clear_stall(endpoint);
+    }
+    error remote_wakeup() noexcept override
+    {
+        return inner.remote_wakeup();
+    }
+    error enter_test_mode(uint8_t) noexcept override
+    {
+        ++entries;
+        return entry_result;
+    }
+    bool poll_event(pal::dcd_event& event) noexcept override
+    {
+        return inner.poll_event(event);
+    }
+    test_dcd inner{};
+    error entry_result{error::ok};
+    unsigned entries{0U};
+};
+
+TEST_F(standard, test_mode_notifies_only_after_successful_hardware_entry)
+{
+    test_mode_controller controller;
+    test_stack local_stack{controller, descriptors};
+    recording_listener listener;
+    local_stack.set_listener(&listener);
+    ASSERT_EQ(local_stack.start(), error::ok);
+    ASSERT_EQ(controller.inner.inject_bus_reset(speed::high), error::ok);
+    ASSERT_EQ(local_stack.poll(), error::ok);
+    for (const error result : {error::unsupported, error::io_error, error::ok})
+    {
+        controller.entry_result = result;
+        ASSERT_EQ(controller.inner.inject_setup(
+                      setup_packet{k_out_device, k_set_feature, k_test_mode, 0x0100U, 0U}),
+                  error::ok);
+        ASSERT_EQ(local_stack.poll(), error::ok);
+        EXPECT_TRUE(listener.test_modes.empty());
+        ASSERT_EQ(controller.inner.complete_transfer(k_ep0_in, 0U), error::ok);
+        EXPECT_EQ(local_stack.poll(), result);
+        EXPECT_EQ(listener.test_modes.size(), result == error::ok ? 1U : 0U);
+    }
+    EXPECT_EQ(controller.entries, 3U);
 }
 
 } // namespace

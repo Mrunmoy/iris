@@ -659,5 +659,51 @@ TEST_F(state_machine, alternate_setting_query)
     EXPECT_EQ(stack.alternate_setting(2U).err(), error::not_found);
 }
 
+// ── DD-012 exclusive completion routing ───────────────────────
+TEST_F(state_machine, owner_receives_completion_exclusively)
+{
+    recording_handler owner;
+    recording_listener listener;
+    stack.set_listener(&listener);
+    ASSERT_EQ(stack.register_interface_handler(0U, owner), error::ok);
+    to_configured();
+    std::array<uint8_t, 8U> buffer{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep1_in, 8U), error::ok);
+    poll();
+    EXPECT_EQ(owner.completions.size(), 1U);
+    EXPECT_TRUE(listener.transfers.empty());
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    no_data(k_out_device, k_set_configuration, 1U, 0U);
+    EXPECT_EQ(owner.completions.size(), 2U);
+    EXPECT_EQ(owner.completions.back().status, pal::transfer_status::cancelled);
+    EXPECT_TRUE(listener.transfers.empty());
+}
+
+TEST_F(state_machine, stale_cancel_keeps_old_owner_across_endpoint_reuse)
+{
+    recording_handler old_owner;
+    recording_handler new_owner;
+    recording_listener listener;
+    stack.set_listener(&listener);
+    ASSERT_EQ(stack.register_interface_handler(0U, old_owner), error::ok);
+    ASSERT_EQ(stack.register_interface_handler(1U, new_owner), error::ok);
+    to_configured();
+    std::array<uint8_t, 8U> buffer{};
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    descriptors.swap_endpoint_owner = true;
+    no_data(k_out_device, k_set_configuration, 1U, 0U);
+    ASSERT_EQ(old_owner.completions.size(), 1U);
+    EXPECT_EQ(old_owner.completions[0].status, pal::transfer_status::cancelled);
+    EXPECT_TRUE(new_owner.completions.empty());
+    EXPECT_TRUE(listener.transfers.empty());
+    ASSERT_EQ(dcd.submit_transfer(k_ep1_in, buffer), error::ok);
+    ASSERT_EQ(dcd.complete_transfer(k_ep1_in, 8U), error::ok);
+    poll();
+    EXPECT_EQ(new_owner.completions.size(), 1U);
+    EXPECT_EQ(old_owner.completions.size(), 1U);
+    EXPECT_TRUE(listener.transfers.empty());
+}
+
 } // namespace
 } // namespace iris::device::test

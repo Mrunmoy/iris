@@ -264,6 +264,10 @@ public:
         using span_t = std::span<const dcd_endpoint_config>;
         if (configuration_value == 1U)
         {
+            if (swap_endpoint_owner && alternate_setting == 0U)
+            {
+                return interface_number == 1U ? span_t{k_c1_i0_a0} : span_t{};
+            }
             if (interface_number == 0U && alternate_setting == 0U)
             {
                 return span_t{k_c1_i0_a0};
@@ -309,6 +313,7 @@ public:
 
     std::span<const uint8_t> device{k_device_descriptor};
     std::span<const uint8_t> configuration{k_configuration_1};
+    bool swap_endpoint_owner{false};
     bool is_self_powered{false};
     bool supports_remote_wakeup{true};
     mutable size_t descriptor_calls{0U};
@@ -354,6 +359,11 @@ public:
         return interface_result;
     }
 
+    void on_transfer_complete(const pal::dcd_event& event) noexcept override
+    {
+        completions.push_back(event);
+    }
+    std::vector<pal::dcd_event> completions{};
     size_t calls{0U};
     setup_packet last_setup{};
     size_t data_size{0U};
@@ -480,14 +490,14 @@ protected:
 
     /// No-data request expected to succeed: the status IN ZLP is pending; complete it.
     void no_data(const uint8_t bm_request_type, const uint8_t b_request, const uint16_t w_value,
-                 const uint16_t w_index)
+                 const uint16_t w_index, const error expected = error::ok)
     {
         send_setup(bm_request_type, b_request, w_value, w_index, 0U);
         ASSERT_FALSE(ep0_stalled());
         ASSERT_TRUE(dcd.has_pending(k_ep0_in));
         ASSERT_TRUE(dcd.pending_buffer(k_ep0_in).empty());
         ASSERT_EQ(dcd.complete_transfer(k_ep0_in, 0U), error::ok);
-        poll();
+        EXPECT_EQ(stack.poll(), expected);
         ASSERT_EQ(stack.pipe().current_stage(), control_pipe::stage::idle);
     }
 
