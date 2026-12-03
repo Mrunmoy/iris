@@ -254,6 +254,16 @@ inline constexpr size_t k_max_ntb_build_datagrams = 16U; ///< Bound on frames pe
 [[nodiscard]] core::result<size_t> build_ntb16(std::span<uint8_t> out, uint16_t sequence,
                                                std::span<const uint8_t> frame) noexcept;
 
+/// @brief Build a single-frame OUT NTB16 honoring negotiated payload and NDP alignment.
+/// @param out Bounded output storage, also capped by dwNtbOutMaxSize.
+/// @param sequence Transfer sequence.
+/// @param frame Ethernet frame including its 14-byte MAC header.
+/// @param parameters Device GET_NTB_PARAMETERS response.
+/// @return Encoded size, invalid_argument for invalid alignment, or invalid_length on overflow.
+[[nodiscard]] core::result<size_t> build_ntb16(std::span<uint8_t> out, uint16_t sequence,
+                                               std::span<const uint8_t> frame,
+                                               const ntb_parameters& parameters) noexcept;
+
 /// @brief Build an NTB32 holding @p frames, datagrams 4-byte aligned, single NDP32 at the end.
 /// @param out Destination buffer.
 /// @param sequence wSequence.

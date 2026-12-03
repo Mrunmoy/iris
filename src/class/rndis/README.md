@@ -54,3 +54,33 @@ the minimal 802.3 OID set, and the PACKET_MSG bulk data plane. No heap, no excep
 `tests/test_rndis.cpp` covers the codecs, overflow-safe PACKET_MSG bounds, every state
 transition, the QUERY/SET OIDs, NOT_SUPPORTED replies, notification and queue bounds, and
 bulk OUT/IN.
+
+## Host driver
+
+`rndis_host(host_stack_core&, network_interface&)` implements DD-014 dispatch.
+Register the instance for `02/02/FF` or `E0/01/03`. One instance owns one function;
+keep it and its collaborators alive until disconnect cancellations complete, and
+call its APIs from the host polling context.
+
+Bring-up sends INITIALIZE, queries `OID_802_3_CURRENT_ADDRESS`, and sets directed,
+broadcast, and all-multicast filtering. Every response is checked for type, length,
+RequestID, and success status. `mac_address()` exposes the queried six bytes;
+`max_transfer_size()` exposes the device's advertised transfer bound. `ready()`
+becomes true after filter completion and bridge link-up.
+
+The Union descriptor selects the data interface. Legacy descriptors without Union
+may use the immediately adjacent CDC Data interface. The optional notification
+endpoint is discovered; responses are fetched directly after command completion.
+The current bring-up expects the response to be available on that request and does
+not implement notification-driven delayed-response retries.
+
+`poll_tx()` pulls a bridge frame, or `send_frame()` copies a supplied frame, then
+wraps it in PACKET_MSG subject to the device transfer limit. Bulk IN parses all
+concatenated messages and forwards frames to the bridge. Frames are bounded at
+1514 bytes; RX/TX storage is 16 KiB each, control storage 256 bytes. Submission
+errors return directly; asynchronous failures appear in `last_error()`. Idle RX
+timeouts re-post reception. Disconnect cancels transfers and lowers the bridge link.
+
+`tests/test_rndis_host_integration.cpp` verifies full enumeration, MAC readback,
+packet filtering, bidirectional Ethernet traffic, both class triples, legacy
+Union-free descriptors, and rejection of a mismatched response RequestID.

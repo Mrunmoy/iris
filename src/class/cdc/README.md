@@ -53,3 +53,42 @@ wire bytes as structs.
 
 `tests/test_cdc_{descriptors,acm,ecm,ncm,eem}.cpp`; `tests/cdc_test_net.hpp` is a recording
 `network_interface` double.
+
+## Host drivers
+
+`acm_host`, `ecm_host`, and `ncm_host` implement `host::class_driver` using DD-014
+completion dispatch. Construct them with the host stack (and a
+`bridge::network_interface&` for Ethernet), then register class `0x02` with subclass
+`0x02`, `0x06`, or `0x0D`, respectively. One instance binds one function. Keep the
+driver and collaborators alive through disconnect cancellation completions; all
+calls run in the host polling context.
+
+The drivers copy descriptor identity and discover the Union subordinate interface,
+its bulk endpoint pair in a single alternate setting, and optional notification IN
+endpoint. They do not retain the temporary configuration span. Notification endpoints
+are discovered but not polled; link-up currently represents successful control bring-up.
+
+- ACM exposes asynchronous line coding and DTR/RTS requests, copied `send_data`,
+  and partial `poll_rx` reads. A received buffer is held until consumed, providing
+  bounded backpressure. `last_line_coding()` changes on a successful GET completion.
+- ECM selects the data alternate, sets directed/broadcast/all-multicast filtering,
+  raises the bridge link, and starts receiving.
+- NCM fetches and validates NTB parameters before selecting the data alternate.
+  It uses mandatory NTB16 without CRC, honors negotiated OUT payload/NDP alignment,
+  and delivers every datagram in received NTBs. Devices advertising IN NTBs larger
+  than the 16 KiB receive capacity are rejected as unsupported.
+
+Ethernet `poll_tx()` consumes one frame from the bridge; `send_frame()` accepts a
+caller frame directly. Received frames go to `network_interface::send_frame()`.
+TX and RX each have 16 KiB storage, control has 256 bytes, and Ethernet frames are
+limited to 1514 bytes. A busy TX leaves the bridge queue untouched. Other submission
+errors are returned; a frame already pulled from the bridge is not retained for retry.
+Asynchronous errors are exposed by `last_error()`. Idle receive timeouts re-prime
+RX; other transfer failures stop that pipe. Packet-aligned OUT transfers send a
+terminating ZLP. Disconnect cancels owned transfers and lowers Ethernet links.
+
+`tests/test_cdc_host_integration.cpp` uses `host_stack`, `device_stack`, and `sim_bus`
+for enumeration, ACM control/data round trips, ECM alternate/filter bring-up, NCM
+parameter negotiation and multi-datagram RX. Regressions cover packet boundaries,
+partial reads, cancellation, descriptor validation, invalid parameters, negotiated
+alignment, and continued reception after a malformed frame.

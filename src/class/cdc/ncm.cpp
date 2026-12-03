@@ -479,6 +479,45 @@ core::result<size_t> build_ntb16(const std::span<uint8_t> out, const uint16_t se
     return build_ntb(out, ntb_format::ntb16, sequence, frames, false);
 }
 
+core::result<size_t> build_ntb16(std::span<uint8_t> out, uint16_t sequence,
+                                 std::span<const uint8_t> frame,
+                                 const ntb_parameters& parameters) noexcept
+{
+    // USB-CDC-NCM-1.0 §3.3: payload follows the Ethernet MAC header.
+    const size_t divisor = parameters.w_ndp_out_divisor;
+    const size_t remainder = parameters.w_ndp_out_payload_remainder;
+    const size_t alignment = parameters.w_ndp_out_alignment;
+    if (divisor == 0 || remainder >= divisor || alignment < 4 ||
+        (alignment & (alignment - 1U)) != 0)
+        return core::error::invalid_argument;
+    const size_t start = 12U + (remainder + divisor - (26U % divisor)) % divisor;
+    const size_t limit = std::min<size_t>(out.size(), parameters.dw_ntb_out_max_size);
+    if (frame.size() < 14 || start > limit || frame.size() > limit - start)
+        return core::error::invalid_length;
+    const size_t end = start + frame.size();
+    const size_t ndp_offset = (end + alignment - 1U) & ~(alignment - 1U);
+    constexpr size_t table_size = 16U;
+    if (ndp_offset > limit || table_size > limit - ndp_offset || ndp_offset + table_size > 0xFFFFU)
+        return core::error::invalid_length;
+    const size_t total = ndp_offset + table_size;
+    std::fill_n(out.begin(), total, uint8_t{0});
+    std::copy(frame.begin(), frame.end(), out.begin() + static_cast<ptrdiff_t>(start));
+    ndp16<1U> table{};
+    table.count = 1;
+    table.datagrams[0] = {static_cast<uint16_t>(start), static_cast<uint16_t>(frame.size())};
+    const core::error encoded = table.encode(out.subspan(ndp_offset));
+    if (encoded != core::error::ok)
+        return encoded;
+    nth16 header{};
+    header.w_sequence = sequence;
+    header.w_block_length = static_cast<uint16_t>(total);
+    header.w_ndp_index = static_cast<uint16_t>(ndp_offset);
+    const core::error result = header.encode(out);
+    if (result != core::error::ok)
+        return result;
+    return total;
+}
+
 core::result<size_t> build_ntb32(const std::span<uint8_t> out, const uint16_t sequence,
                                  const std::span<const std::span<const uint8_t>> frames,
                                  const bool append_crc) noexcept
