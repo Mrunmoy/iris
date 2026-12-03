@@ -318,8 +318,8 @@ TEST_F(sim_bus_test, validation_and_endpoint_lifecycle)
         core::error::invalid_argument);
     EXPECT_EQ(bus.device().open_endpoint({ep, usb::transfer_type::control, 8U}),
               core::error::invalid_argument);
-    EXPECT_EQ(bus.device().open_endpoint({ep, usb::transfer_type::isochronous, 8U}),
-              core::error::unsupported);
+    EXPECT_EQ(bus.device().open_endpoint({ep, usb::transfer_type::isochronous, 1024U}),
+              core::error::invalid_argument);
     EXPECT_EQ(bus.device().open_endpoint({ep, usb::transfer_type::interrupt, 8U, 2U}),
               core::error::unsupported);
     EXPECT_EQ(bus.device().close_endpoint(ep), core::error::not_found);
@@ -398,7 +398,8 @@ TEST_F(sim_bus_test, malformed_host_requests)
     }
     hcd_transfer_request r = good;
     r.type = usb::transfer_type::isochronous;
-    EXPECT_EQ(bus.host().submit_transfer(r).err(), core::error::unsupported);
+    r.device_speed = usb::speed::low;
+    EXPECT_EQ(bus.host().submit_transfer(r).err(), core::error::invalid_argument);
     r = good;
     r.split.hub_address = 1U;
     EXPECT_EQ(bus.host().submit_transfer(r).err(), core::error::unsupported);
@@ -843,3 +844,153 @@ TEST(sim_bus_contract, setup_and_reset_backpressure_can_be_drained)
     EXPECT_FALSE(bus.device().poll_event(de));
 }
 } // namespace
+
+// ── isochronous frames ───────────────────────────────────────
+
+// DD-015 / USB-2.0 §5.6.3–5.6.5: one frame, no handshake or retry.
+TEST(sim_bus_isochronous, full_and_high_speed_both_directions_and_bandwidth)
+{
+    for (usb::speed speed : {usb::speed::full, usb::speed::high})
+    {
+        for (uint8_t address : {uint8_t{0x01U}, uint8_t{0x81U}})
+        {
+            for (uint8_t transactions = 1U; transactions <= (speed == usb::speed::high ? 3U : 1U);
+                 ++transactions)
+            {
+                bus_type bus{speed, speed};
+                ASSERT_EQ(bus.device().init(), core::error::ok);
+                ASSERT_EQ(bus.host().init(), core::error::ok);
+                ASSERT_EQ(bus.device().connect(), core::error::ok);
+                ASSERT_EQ(bus.host().set_port_power(1U, true), core::error::ok);
+                ASSERT_EQ(bus.step(), core::error::ok);
+                ASSERT_EQ(bus.host().reset_port(1U), core::error::ok);
+                ASSERT_EQ(bus.step(), core::error::ok);
+                dcd_event de{};
+                hcd_event he{};
+                while (bus.device().poll_event(de))
+                {
+                }
+                while (bus.host().poll_event(he))
+                {
+                }
+                const uint16_t mps = speed == usb::speed::high ? 1024U : 1023U;
+                const usb::endpoint_address ep{address};
+                ASSERT_EQ(bus.device().open_endpoint(
+                              {ep, usb::transfer_type::isochronous, mps, transactions, 1U}),
+                          core::error::ok);
+                std::array<uint8_t, 4096U> device{};
+                std::array<uint8_t, 4096U> host{};
+                const size_t length = size_t{mps} * transactions;
+                for (size_t i = 0U; i < device.size(); ++i)
+                {
+                    if (ep.dir() == usb::direction::in)
+                    {
+                        device[i] = static_cast<uint8_t>(i);
+                    }
+                    else
+                    {
+                        host[i] = static_cast<uint8_t>(i);
+                    }
+                }
+                ASSERT_EQ(bus.device().submit_transfer(ep, device), core::error::ok);
+                // An idle frame must not consume a device-only buffer.
+                ASSERT_EQ(bus.step(), core::error::ok);
+                EXPECT_FALSE(bus.device().poll_event(de));
+                hcd_transfer_request request{};
+                request.endpoint = ep;
+                request.type = usb::transfer_type::isochronous;
+                request.device_speed = speed;
+                request.root_port = 1U;
+                request.max_packet_size = mps;
+                request.transactions_per_microframe = transactions;
+                request.buffer = host;
+                ASSERT_TRUE(bus.host().submit_transfer(request).has_value());
+                const uint16_t before = bus.host().frame_number();
+                ASSERT_EQ(bus.step(), core::error::ok);
+                EXPECT_EQ(bus.host().frame_number(), (before + 1U) & 0x7FFU);
+                ASSERT_TRUE(bus.host().poll_event(he));
+                ASSERT_TRUE(bus.device().poll_event(de));
+                EXPECT_EQ(he.status, hcd_transfer_status::completed);
+                EXPECT_EQ(de.status, transfer_status::completed);
+                EXPECT_EQ(he.actual_length, length);
+                EXPECT_EQ(de.actual_length, length);
+                for (size_t i = 0U; i < length; ++i)
+                {
+                    EXPECT_EQ(device[i], host[i]);
+                }
+                // No primed buffer: consume the next frame immediately, once only.
+                ASSERT_TRUE(bus.host().submit_transfer(request).has_value());
+                ASSERT_EQ(bus.step(), core::error::ok);
+                ASSERT_TRUE(bus.host().poll_event(he));
+                EXPECT_EQ(he.actual_length, 0U);
+                EXPECT_EQ(he.status, hcd_transfer_status::completed);
+                ASSERT_EQ(bus.step(), core::error::ok);
+                EXPECT_FALSE(bus.host().poll_event(he));
+                EXPECT_FALSE(bus.device().poll_event(de));
+            }
+        }
+    }
+}
+
+TEST(sim_bus_isochronous, rejects_invalid_speed_packet_and_transaction_count)
+{
+    for (usb::speed speed : {usb::speed::low, usb::speed::full, usb::speed::high})
+    {
+        for (uint8_t transactions :
+             {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U}, uint8_t{4U}})
+        {
+            for (uint16_t mps : {uint16_t{0U}, uint16_t{1023U}, uint16_t{1024U}, uint16_t{1025U}})
+            {
+                bus_type bus{speed, speed};
+                ASSERT_EQ(bus.device().init(), core::error::ok);
+                ASSERT_EQ(bus.host().init(), core::error::ok);
+                const bool valid =
+                    mps != 0U &&
+                    ((speed == usb::speed::full && mps <= 1023U && transactions == 1U) ||
+                     (speed == usb::speed::high && mps <= 1024U && transactions >= 1U &&
+                      transactions <= 3U));
+                const usb::endpoint_address ep{0x81U};
+                EXPECT_EQ(bus.device().open_endpoint(
+                              {ep, usb::transfer_type::isochronous, mps, transactions}),
+                          valid ? core::error::ok : core::error::invalid_argument);
+                hcd_transfer_request request{};
+                request.endpoint = ep;
+                request.type = usb::transfer_type::isochronous;
+                request.device_speed = speed;
+                request.root_port = 1U;
+                request.max_packet_size = mps;
+                request.transactions_per_microframe = transactions;
+                EXPECT_EQ(bus.host().submit_transfer(request).has_value(), valid);
+            }
+        }
+    }
+}
+
+TEST_F(sim_bus_test, iso_short_empty_closed_and_halted_never_retry_or_stall)
+{
+    const usb::endpoint_address ep{0x81U};
+    std::array<uint8_t, 3U> data{1U, 2U, 3U};
+    std::array<uint8_t, 8U> received{};
+    hcd_transfer_request r = request(ep, received, usb::transfer_type::isochronous);
+    ASSERT_TRUE(bus.host().submit_transfer(r).has_value());
+    ASSERT_EQ(bus.step(), core::error::ok);
+    ASSERT_TRUE(bus.host().poll_event(he));
+    EXPECT_EQ(he.actual_length, 0U);
+    open(ep, usb::transfer_type::isochronous);
+    ASSERT_EQ(bus.device().stall_endpoint(ep), core::error::ok);
+    ASSERT_EQ(bus.device().submit_transfer(ep, data), core::error::ok);
+    ASSERT_TRUE(bus.host().submit_transfer(r).has_value());
+    ASSERT_EQ(bus.step(), core::error::ok);
+    ASSERT_TRUE(bus.host().poll_event(he));
+    EXPECT_EQ(he.status, hcd_transfer_status::completed);
+    EXPECT_EQ(he.actual_length, 3U);
+    ASSERT_TRUE(bus.device().poll_event(de));
+    EXPECT_EQ(de.status, transfer_status::completed);
+    ASSERT_EQ(bus.device().submit_transfer(ep, {}), core::error::ok);
+    ASSERT_TRUE(bus.host().submit_transfer(r).has_value());
+    ASSERT_EQ(bus.step(), core::error::ok);
+    ASSERT_TRUE(bus.host().poll_event(he));
+    ASSERT_TRUE(bus.device().poll_event(de));
+    EXPECT_EQ(he.actual_length, 0U);
+    EXPECT_EQ(de.actual_length, 0U);
+}

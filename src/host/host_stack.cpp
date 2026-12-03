@@ -93,13 +93,28 @@ core::error host_stack_core::stop() noexcept
     }
     m_stopping = true;
     m_error = core::error::ok;
-    for (uint8_t i = 0U; i < m_root_ports; ++i)
+    for (uint8_t i = 0U; i < k_max_devices; ++i)
     {
         fail_port(i, core::error::ok);
+        if (i >= m_root_ports)
+        {
+            continue;
+        }
         const core::error err = m_controller.set_port_power(static_cast<uint8_t>(i + 1U), false);
         if (err != core::error::ok)
         {
             m_error = err;
+        }
+    }
+    for (const class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner != nullptr)
+        {
+            const core::error err = m_controller.cancel_transfer(transfer.handle);
+            if (err != core::error::ok && err != core::error::not_found)
+            {
+                m_error = err;
+            }
         }
     }
     // Buffers remain owned by the stack until the controller returns each completion.
@@ -118,6 +133,13 @@ core::error host_stack_core::stop() noexcept
     for (const port_slot& slot : m_ports)
     {
         if (slot.transfer_inflight)
+        {
+            return m_error == core::error::ok ? core::error::busy : m_error;
+        }
+    }
+    for (const class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner != nullptr)
         {
             return m_error == core::error::ok ? core::error::busy : m_error;
         }
@@ -177,7 +199,7 @@ core::error host_stack_core::poll() noexcept
         }
     }
 
-    for (uint8_t i = 0U; i < m_root_ports; ++i)
+    for (uint8_t i = 0U; i < k_max_devices; ++i)
     {
         if (!m_stopping)
         {
@@ -252,6 +274,7 @@ void host_stack_core::on_port_event(const pal::hcd_event& event) noexcept
             m_address_used[slot.address] = false;
         }
         slot = port_slot{};
+        slot.root_port = event.port;
         slot.phase = enum_phase::debounce;
         slot.state = device_attach_state::attached;
         slot.phase_deadline = m_clock.now_us() + k_attach_debounce_us;
@@ -273,7 +296,7 @@ void host_stack_core::on_port_event(const pal::hcd_event& event) noexcept
 
 void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
 {
-    for (uint8_t i = 0U; i < m_root_ports; ++i)
+    for (uint8_t i = 0U; i < k_max_devices; ++i)
     {
         port_slot& slot = m_ports[i];
         if (!slot.transfer_inflight || !(slot.pending == event.handle))
@@ -283,10 +306,12 @@ void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
         slot.transfer_inflight = false;
         if (slot.phase == enum_phase::draining)
         {
+            const uint8_t root_port = slot.root_port;
             const bool reconnect = slot.reconnect_pending && !m_stopping;
             slot = port_slot{};
             if (reconnect)
             {
+                slot.root_port = root_port;
                 slot.phase = enum_phase::debounce;
                 slot.state = device_attach_state::attached;
                 slot.phase_deadline = m_clock.now_us() + k_attach_debounce_us;
@@ -336,7 +361,7 @@ void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
             }
             case enum_phase::set_address:
                 slot.state = device_attach_state::addressed;
-                notify(port, slot.address, device_attach_state::addressed, slot.speed);
+                notify(slot.root_port, slot.address, device_attach_state::addressed, slot.speed);
                 slot.phase = enum_phase::set_address_recovery;
                 slot.phase_deadline = m_clock.now_us() + k_set_address_recovery_us;
                 m_addr0_port = 0U;
@@ -460,6 +485,11 @@ void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
                             binding.interface_sub_class = slot.buffer[offset + 6U];
                             binding.interface_protocol = slot.buffer[offset + 7U];
                             binding.bus_speed = slot.speed;
+                            binding.root_port = slot.root_port;
+                            binding.ep0_mps = slot.ep0_mps;
+                            binding.split = slot.split;
+                            binding.config_descriptor = {slot.buffer.data(),
+                                                         slot.config_total_length};
                             for (class_driver_slot& driver_slot : m_drivers)
                             {
                                 if (driver_slot.driver == nullptr)
@@ -488,6 +518,7 @@ void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
                                         fail_port(i, err);
                                         return;
                                     }
+                                    binding.config_descriptor = {};
                                     slot.bindings[slot.binding_count++] =
                                         bound_driver{driver_slot.driver, binding};
                                     break;
@@ -497,12 +528,22 @@ void host_stack_core::on_transfer_event(const pal::hcd_event& event) noexcept
                         offset += length;
                     }
                 }
-                notify(port, slot.address, device_attach_state::configured, slot.speed);
+                notify(slot.root_port, slot.address, device_attach_state::configured, slot.speed);
                 break;
             }
             default: break;
         }
         return;
+    }
+    for (class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner != nullptr && transfer.handle == event.handle)
+        {
+            class_driver* owner = transfer.owner;
+            transfer = {};
+            owner->on_transfer_complete(event.handle, event.status, event.actual_length);
+            return;
+        }
     }
 }
 
@@ -541,8 +582,10 @@ void host_stack_core::advance_port(const uint8_t port_index) noexcept
         submit_or_fail(slot, port, true, std::span<uint8_t>{slot.buffer}.first(18U));
         return;
     }
-    if (slot.phase == enum_phase::reset_recovery && now >= slot.phase_deadline)
+    if (slot.phase == enum_phase::reset_recovery && now >= slot.phase_deadline &&
+        (m_addr0_port == 0U || m_addr0_port == port))
     {
+        m_addr0_port = port;
         slot.setup =
             usb::setup_packet{0x80U, usb::ch9::k_request_get_descriptor,
                               static_cast<uint16_t>(usb::ch9::k_descriptor_device << 8U), 0U, 8U};
@@ -551,7 +594,8 @@ void host_stack_core::advance_port(const uint8_t port_index) noexcept
     }
 }
 
-core::error host_stack_core::submit_control(port_slot& slot, const uint8_t port, const bool /*in*/,
+core::error host_stack_core::submit_control(port_slot& slot, const uint8_t /*port*/,
+                                            const bool /*in*/,
                                             const std::span<uint8_t> data) noexcept
 {
     pal::hcd_transfer_request request{};
@@ -566,7 +610,8 @@ core::error host_stack_core::submit_control(port_slot& slot, const uint8_t port,
     request.type = usb::transfer_type::control;
     request.device_speed = slot.speed;
     request.max_packet_size = slot.ep0_mps;
-    request.root_port = port;
+    request.root_port = slot.root_port;
+    request.split = slot.split;
     request.setup = &slot.setup;
     request.buffer = data;
     const core::result<pal::hcd_transfer_handle> handle = m_controller.submit_transfer(request);
@@ -593,12 +638,20 @@ void host_stack_core::fail_port(const uint8_t port_index, const core::error reas
 {
     port_slot& slot = m_ports[port_index];
     const uint8_t port = static_cast<uint8_t>(port_index + 1U);
+    const uint8_t root_port = slot.root_port;
+    for (uint8_t child = k_max_ports; child < k_max_devices; ++child)
+    {
+        if (m_ports[child].hub_address != 0U && m_ports[child].hub_address == slot.address)
+        {
+            fail_port(child, core::error::ok);
+        }
+    }
     unbind_port(slot);
     if (slot.address != 0U)
     {
         m_address_used[slot.address] = false;
     }
-    if (reason != core::error::ok && reason != core::error::cancelled)
+    if (port_index < m_root_ports && reason != core::error::ok && reason != core::error::cancelled)
     {
         const core::error err = m_controller.set_port_power(port, false);
         if (err != core::error::ok)
@@ -630,9 +683,12 @@ void host_stack_core::fail_port(const uint8_t port_index, const core::error reas
     }
     if (reason != core::error::ok && m_listener != nullptr)
     {
-        m_listener->on_enumeration_failed(port, reason);
+        m_listener->on_enumeration_failed(root_port, reason);
     }
-    notify(port, 0U, device_attach_state::detached, usb::speed::full);
+    if (root_port != 0U)
+    {
+        notify(root_port, 0U, device_attach_state::detached, usb::speed::full);
+    }
 }
 
 void host_stack_core::notify(const uint8_t port, const uint8_t address,
@@ -658,11 +714,142 @@ uint8_t host_stack_core::allocate_address() noexcept
 
 void host_stack_core::unbind_port(port_slot& slot) noexcept
 {
+    for (class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner != nullptr && transfer.address == slot.address)
+        {
+            const core::error err = m_controller.cancel_transfer(transfer.handle);
+            if (err != core::error::ok && err != core::error::not_found)
+            {
+                m_error = err;
+            }
+        }
+    }
     for (size_t i = 0U; i < slot.binding_count; ++i)
     {
         slot.bindings[i].driver->on_unbound(slot.bindings[i].binding);
     }
     slot.binding_count = 0U;
+}
+
+// ── class transfers and hub attachment ─────────────────────────
+
+core::result<pal::hcd_transfer_handle>
+host_stack_core::submit_class_transfer(class_driver& owner,
+                                       const pal::hcd_transfer_request& request) noexcept
+{
+    if (!m_started || m_stopping)
+    {
+        return core::error::invalid_state;
+    }
+    for (class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner == nullptr)
+        {
+            const core::result<pal::hcd_transfer_handle> result =
+                m_controller.submit_transfer(request);
+            if (result.has_value())
+            {
+                transfer = {&owner, result.value(), request.device_address};
+            }
+            return result;
+        }
+    }
+    return core::error::no_buffer;
+}
+
+core::error host_stack_core::cancel_class_transfer(pal::hcd_transfer_handle handle) noexcept
+{
+    for (const class_transfer& transfer : m_class_transfers)
+    {
+        if (transfer.owner != nullptr && transfer.handle == handle)
+        {
+            return m_controller.cancel_transfer(handle);
+        }
+    }
+    return core::error::not_found;
+}
+
+core::error host_stack_core::attach_hub_device(uint8_t root_port, uint8_t hub_address,
+                                               uint8_t hub_port, usb::speed speed) noexcept
+{
+    if (!m_started || m_stopping)
+    {
+        return core::error::invalid_state;
+    }
+    if (root_port == 0U || root_port > m_root_ports || hub_address == 0U || hub_address > 127U ||
+        hub_port == 0U || hub_port > 31U || speed > usb::speed::high)
+    {
+        return core::error::invalid_argument;
+    }
+    const port_slot* parent = nullptr;
+    for (const port_slot& slot : m_ports)
+    {
+        if (slot.hub_address == hub_address && slot.hub_port == hub_port)
+        {
+            return core::error::already_exists;
+        }
+        if (slot.address == hub_address && slot.phase == enum_phase::configured &&
+            slot.root_port == root_port)
+        {
+            parent = &slot;
+        }
+    }
+    if (parent == nullptr)
+    {
+        return core::error::not_found;
+    }
+    for (size_t i = k_max_ports; i < k_max_devices; ++i)
+    {
+        port_slot& slot = m_ports[i];
+        if (slot.phase == enum_phase::idle)
+        {
+            slot = {};
+            slot.root_port = root_port;
+            slot.hub_address = hub_address;
+            slot.hub_port = hub_port;
+            slot.speed = speed;
+            slot.ep0_mps = speed == usb::speed::high ? 64U : 8U;
+            // USB-2.0 §11.14: inherit an upstream TT through a full-speed hub.
+            slot.split = speed == usb::speed::high
+                             ? pal::hcd_split_route{}
+                             : (parent->speed == usb::speed::high
+                                    ? pal::hcd_split_route{hub_address, hub_port}
+                                    : parent->split);
+            slot.phase = enum_phase::reset_recovery;
+            slot.state = device_attach_state::defaulted;
+            slot.phase_deadline = m_clock.now_us() + k_reset_recovery_us;
+            return core::error::ok;
+        }
+    }
+    return core::error::table_full;
+}
+
+core::error host_stack_core::detach_hub_device(uint8_t hub_address, uint8_t hub_port) noexcept
+{
+    for (uint8_t i = k_max_ports; i < k_max_devices; ++i)
+    {
+        if (m_ports[i].hub_address == hub_address && m_ports[i].hub_port == hub_port &&
+            hub_address != 0U)
+        {
+            fail_port(i, core::error::ok);
+            return core::error::ok;
+        }
+    }
+    return core::error::not_found;
+}
+
+uint8_t host_stack_core::address_on_hub_port(uint8_t hub_address, uint8_t hub_port) const noexcept
+{
+    for (size_t i = k_max_ports; i < k_max_devices; ++i)
+    {
+        if (m_ports[i].hub_address == hub_address && m_ports[i].hub_port == hub_port &&
+            hub_address != 0U)
+        {
+            return m_ports[i].address;
+        }
+    }
+    return 0U;
 }
 
 uint8_t host_stack_core::port_index(const uint8_t root_port) noexcept

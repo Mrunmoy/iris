@@ -6,6 +6,7 @@ iris_add_module(iris_host
     SOURCES
         bandwidth_scheduler.cpp
         hub.cpp
+        hub_host.cpp
         host_stack.cpp
     PUBLIC_DEPS iris::core iris::usb iris::pal iris::xhci
 )

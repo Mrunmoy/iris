@@ -24,8 +24,9 @@ namespace iris::pal::sim
 /// @tparam TransferCapacity Maximum simultaneous host requests (1..65534).
 /// @tparam EventCapacity Power-of-two capacity of each controller event FIFO.
 /// @note Single-context use only. Buffers remain caller-owned until completion is polled.
-///       One packet per active pipe per step; electrical timing, bandwidth accounting,
-///       isochronous transfers, split transactions and high-bandwidth periodic pipes are omitted.
+///       One packet (one frame payload for isochronous) per active pipe per step.
+///       Electrical timing, bandwidth accounting,
+///       split transactions and high-bandwidth interrupt pipes are omitted.
 ///       A busy pipe refuses additional host requests (DD-006). Event backpressure is explicit.
 template <size_t EndpointCapacity = 16U, size_t TransferCapacity = 16U, size_t EventCapacity = 64U>
 class sim_bus
@@ -165,11 +166,19 @@ public:
                 return core::error::invalid_argument;
             }
             if (config.type != usb::transfer_type::bulk &&
-                config.type != usb::transfer_type::interrupt)
+                config.type != usb::transfer_type::interrupt &&
+                config.type != usb::transfer_type::isochronous)
             {
                 return core::error::unsupported;
             }
-            if (config.transactions_per_microframe != 1U)
+            if (config.type == usb::transfer_type::isochronous &&
+                !valid_iso(m_bus.negotiated_speed(), config.max_packet_size,
+                           config.transactions_per_microframe))
+            {
+                return core::error::invalid_argument;
+            }
+            if (config.type != usb::transfer_type::isochronous &&
+                config.transactions_per_microframe != 1U)
             {
                 return core::error::unsupported;
             }
@@ -210,7 +219,7 @@ public:
                 return err;
             }
             endpoint& ep = m_bus.m_endpoints[index(address)];
-            if (ep.halted)
+            if (ep.halted && ep.config.type != usb::transfer_type::isochronous)
             {
                 return core::error::stall;
             }
@@ -452,7 +461,7 @@ public:
     /// @note Completion slots are reserved, so backpressure never loses a completion.
     [[nodiscard]] core::error step() noexcept
     {
-        m_frame = static_cast<uint16_t>(m_frame + 1U);
+        m_frame = static_cast<uint16_t>((m_frame + 1U) & 0x7FFU);
         if (m_disconnect_fault)
         {
             m_disconnect_fault = false;
@@ -749,7 +758,13 @@ private:
         {
             return core::error::invalid_argument;
         }
-        if (r.type == usb::transfer_type::isochronous || r.transactions_per_microframe != 1U ||
+        if (r.type == usb::transfer_type::isochronous &&
+            (!valid_iso(r.device_speed, r.max_packet_size, r.transactions_per_microframe) ||
+             r.endpoint.number() == 0U))
+        {
+            return core::error::invalid_argument;
+        }
+        if ((r.type != usb::transfer_type::isochronous && r.transactions_per_microframe != 1U) ||
             r.split.hub_address != 0U)
         {
             return core::error::unsupported;
@@ -802,6 +817,46 @@ private:
         }
         return {m_next_handle};
     }
+    [[nodiscard]] static bool valid_iso(usb::speed speed, uint16_t mps,
+                                        uint8_t transactions) noexcept
+    {
+        return (speed == usb::speed::full && mps <= 1023U && transactions == 1U) ||
+               (speed == usb::speed::high && mps <= 1024U && transactions >= 1U &&
+                transactions <= 3U);
+    }
+    // USB-2.0 §5.6.4/§5.6.5: each request consumes exactly one frame, without handshakes.
+    void advance_iso(transfer& t) noexcept
+    {
+        const hcd_transfer_request& r = t.request;
+        if (attached() && m_enabled && r.device_address == m_address && valid(r.endpoint) &&
+            !m_drop)
+        {
+            endpoint& ep = m_endpoints[index(r.endpoint)];
+            if (ep.open && ep.pending && ep.config.type == usb::transfer_type::isochronous)
+            {
+                const size_t budget = std::min(
+                    size_t{r.max_packet_size} * r.transactions_per_microframe,
+                    size_t{ep.config.max_packet_size} * ep.config.transactions_per_microframe);
+                const size_t length =
+                    std::min({r.buffer.size() - t.actual, ep.buffer.size() - ep.actual, budget});
+                for (size_t i = 0U; i < length; ++i)
+                {
+                    if (r.endpoint.dir() == usb::direction::in)
+                    {
+                        r.buffer[t.actual + i] = ep.buffer[ep.actual + i];
+                    }
+                    else
+                    {
+                        ep.buffer[ep.actual + i] = r.buffer[t.actual + i];
+                    }
+                }
+                t.actual += length;
+                ep.actual += length;
+                finish_device(ep, transfer_status::completed);
+            }
+        }
+        finish_host(t, hcd_transfer_status::completed);
+    }
     void retry(transfer& t, hcd_transfer_status status) noexcept
     {
         if (t.retries >= m_retry_limit)
@@ -816,6 +871,11 @@ private:
     [[nodiscard]] core::error advance(transfer& t) noexcept
     {
         const hcd_transfer_request& r = t.request;
+        if (r.type == usb::transfer_type::isochronous)
+        {
+            advance_iso(t);
+            return core::error::ok;
+        }
         if (!attached() || !m_enabled || r.device_address != m_address || m_drop)
         {
             retry(t, hcd_transfer_status::timeout);
