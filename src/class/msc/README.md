@@ -1,7 +1,8 @@
-# `iris::msc` — USB Mass Storage Class (BOT + SCSI block)
+# `iris::msc` — USB Mass Storage Class (BOT + UASP + SCSI block)
 
-Device-side Mass Storage Class transport and SCSI block command engine. Zero heap
-allocation, `-fno-exceptions -fno-rtti`, every error code propagated.
+Device-side Mass Storage Class transports (Bulk-Only and USB Attached SCSI) and the SCSI
+block command engine they share. Zero heap allocation, `-fno-exceptions -fno-rtti`, every
+error code propagated.
 
 ## Authoritative specifications
 
@@ -16,8 +17,24 @@ never committed.
 | `USB-MSC-UFI-1.0` | UFI Command Specification 1.0 | Mode parameter header WP bit (Table 16), Flexible Disk Page (Table 19), READ FORMAT CAPACITIES capacity list (Tables 31–33), sense keys (Table 50) |
 | `T10-SCSI-OPCODES` | T10 numeric opcode list | Operation codes |
 | `T10-SCSI-ASC` | T10 numeric ASC/ASCQ list | Additional sense codes |
-| `USB-MSC-UASP-1.0` (USB-UAS-1.0) | UASP 1.0 | Pipe Usage descriptor name (Table 1) |
-| `INCITS-UAS` | T10 UAS (INCITS 471) | **Blocked** (membership/paywall) — see below |
+| `USB-MSC-UASP-1.0` (USB-UAS-1.0) | UASP 1.0 | Pipe Usage descriptor name (Table 1), 4-pipe model |
+| `INCITS-UAS` | T10 UAS (INCITS 471) | Paywalled — implemented from DD-016 secondary references (below) |
+| `T10-SPC` / `T10-SBC` | ANSI/INCITS SPC / SBC | Paywalled — implemented from DD-016 secondary references (below) |
+
+### DD-016 secondary references (paywalled T10 UAS / SPC / SBC)
+
+Per `docs/DESIGN_DECISIONS.md` DD-016, the following wire formats are implemented against
+upstream Linux kernel sources because the normative ANSI/INCITS documents are paywalled.
+Every affected struct, codec, and command carries a provenance comment in the source.
+
+| Linux source | Used for |
+|---|---|
+| `include/linux/usb/uas.h` | IU IDs (`IU_ID_*`), `struct command_iu` / `sense_iu` / `response_iu` / `task_mgmt_iu`, TMF codes (`TMF_*`), response codes (`RC_*`), pipe IDs, Pipe Usage descriptor |
+| `drivers/usb/storage/uas.c` | Host-side use of tags (1..FFFEh), additional-CDB-length encoding, LUN encoding |
+| `drivers/usb/gadget/function/f_tcm.c` | Device-side UASP flow (READ READY / WRITE READY then SENSE), `len & ~3` masking |
+| `include/scsi/scsi_proto.h` | Opcodes `42h`/`88h`/`8Ah`/`9Eh`, `SAI_READ_CAPACITY_16`, SAM status codes |
+| `drivers/usb/gadget/function/f_mass_storage.c` | INQUIRY / MODE SENSE / READ CAPACITY response layouts, Caching mode page |
+| `drivers/target/target_core_spc.c`, `target_core_sbc.c` (driven by `f_tcm.c`) | VPD 00h/80h/83h layouts, READ CAPACITY(16) data, UNMAP parameter-list parsing |
 
 ## Components
 
@@ -36,17 +53,33 @@ side effect:
 |---|---|---|---|---|
 | 00h | TEST UNIT READY | 6 | Dn | NOT READY / MEDIUM NOT PRESENT without medium |
 | 03h | REQUEST SENSE | 6 | Di ≤ 18 | Honours allocation length; a truncated read returns the prefix and keeps the sense; Additional Sense Length stays 10 |
-| 12h | INQUIRY | 6 | Di ≤ 36 | Product ID `"VIRTUAL DISK    "` (16 ASCII chars, no NUL); EVPD rejected |
-| 1Ah | MODE SENSE(6) | 6 | Di ≤ 36 | Header WP bit; page 05h / 3Fh |
-| 5Ah | MODE SENSE(10) | 10 | Di ≤ 40 | 8-byte header (WP = byte 3 bit 7), Flexible Disk Page 05h; PC = changeable → zero mask, PC = saved → 39h/00h |
+| 12h | INQUIRY | 6 | Di ≤ 36 | Product ID `"VIRTUAL DISK    "` (16 ASCII chars, no NUL); PAGE CODE ≠ 0 without EVPD → 24h |
+| 12h (EVPD) | INQUIRY VPD | 6 | Di ≤ 36 | 00h supported pages `[00 00 00 03 00 80 83]`; 80h Unit Serial Number (default `IRIS-MSC-0000001`, `set_serial_number()`); 83h T10 Vendor ID designator (ASCII, `"IRIS    VIRTUAL DISK    "`); other pages → 24h (DD-016) |
+| 1Ah | MODE SENSE(6) | 6 | Di ≤ 56 | Header WP bit; pages 05h, 08h, 3Fh (= 05h + 08h) |
+| 5Ah | MODE SENSE(10) | 10 | Di ≤ 40 | 8-byte header (WP = byte 3 bit 7); pages 05h, 08h, 3Fh (= 05h only, see below); PC = changeable → zero mask, PC = saved → 39h/00h |
 | 1Bh | START STOP UNIT | 6 | Dn | `block_store::start_stop()`; eject while prevented → 53h/02h |
 | 1Eh | PREVENT ALLOW MEDIUM REMOVAL | 6 | Dn | `block_store::set_prevent_removal()` |
 | 35h | SYNCHRONIZE CACHE(10) | 10 | Dn | `block_store::flush()` |
 | 23h | READ FORMAT CAPACITIES | 10 | Di ≤ 12 | Descriptor 02h (formatted) / 03h (no cartridge) |
 | 25h | READ CAPACITY(10) | 10 | Di 8 | Requires medium, `block_count() > 0`, `block_size() > 0` |
 | 28h / 2Ah | READ(10) / WRITE(10) | 10 | Di / Do | Medium, write protect (DATA PROTECT 07h/27h), LBA range (21h), 64-bit checked length (24h on > 4 GiB) |
+| 9Eh / 10h | READ CAPACITY(16) | 16 | Di ≤ 32 | 64-bit last LBA, block length, protection/exponent bytes 0; 32-bit allocation length; other service actions → 24h (DD-016) |
+| 88h / 8Ah | READ(16) / WRITE(16) | 16 | Di / Do | 64-bit LBA, 32-bit count, overflow-safe 64-bit range check, streamed via `read_blocks64()` / `write_blocks64()` (DD-016) |
+| 42h | UNMAP | 10 | Do ≤ 136 | 8-byte header + up to 8 × 16-byte descriptors; all descriptors validated before any `unmap_blocks()`; write protect 27h; LBA range 21h; length 1..7 or > 136 → 1Ah; ANCHOR → 24h; length 0 → Dn (DD-016) |
 
 CDBs longer than the minimum are accepted (Boot spec CDBs are PAD-ded to 12 bytes).
+
+**Mode pages.** Caching page 08h is `[08h, 12h, WCE (bit 2) | RCD (bit 0), 0…]` (20 bytes),
+WCE from `block_store::write_cache_enabled()`. No block descriptors are returned, so DBD is
+honoured trivially. "Return all pages" (3Fh) differs by CDB: MODE SENSE(10) is pinned by
+USB-MSC-BOOT-1.0 §4.1.1 to a 28h-byte answer (Mode Data Length 26h, FDMP only), so it stays
+Boot-conformant; MODE SENSE(6) is not covered by the Boot spec and returns 05h + 08h per SPC,
+which Linux usb-storage relies on (it reads WCE through 3Fh).
+
+**LBA64.** All block I/O goes through the 64-bit `block_store` hooks. Their defaults forward
+to the 32-bit API, so existing stores keep working unchanged. When `block_count64()` exceeds
+2^32, READ CAPACITY(10) reports last LBA `FFFFFFFFh` so the host switches to READ
+CAPACITY(16).
 
 Backend errors map to sense data: `disconnected`/`not_configured` → NOT READY 3Ah,
 `busy`/`would_block`/`timeout` → NOT READY 04h, `unsupported` → DATA PROTECT 27h,
@@ -96,14 +129,63 @@ stateDiagram-v2
 
 ### UASP (`uasp.hpp`)
 
-Only the Pipe Usage class-specific descriptor is encoded:
-`[bLength = 4, bDescriptorType = 24h, bPipeID, bReserved = 0]`.
+All wire layouts follow DD-016 (`include/linux/usb/uas.h`); multi-byte fields are big-endian.
 
-**Deferred:** UAS Information Unit codecs (COMMAND, SENSE, RESPONSE, TASK MANAGEMENT,
-READ READY, WRITE READY). Their IDs and field layouts are defined only by T10 UAS
-(`INCITS-UAS`, INCITS 471), which is a normative blocker: it requires T10 membership or
-purchase and is not in `references/`. `uasp::iu_codecs_available()` returns `false` until
-it is.
+| IU | ID | Size | Codec |
+|---|---|---|---|
+| COMMAND | 01h | 32 | `command_iu` — tag (1..FFFEh), prio/attr, additional CDB length (bits 7..2; non-zero → `unsupported`), 8-byte LUN, 16-byte CDB |
+| SENSE | 03h | 16 + len | `sense_iu` — tag, status qualifier, status (GOOD 00h, CHECK CONDITION 02h, BUSY 08h, RESERVATION CONFLICT 18h, TASK SET FULL 28h), length ≤ 18, fixed-format sense |
+| RESPONSE | 04h | 8 | `response_iu` — tag, 3-byte additional info, response code (00h/02h/04h/05h/08h/09h/0Ah) |
+| TASK MANAGEMENT | 05h | 16 | `task_management_iu` — tag, function, task tag, LUN |
+| READ READY | 06h | 4 | `read_ready_iu` — tag |
+| WRITE READY | 07h | 4 | `write_ready_iu` — tag |
+
+Pipe Usage descriptor: `[bLength = 4, bDescriptorType = 24h, bPipeID, bReserved = 0]`.
+
+#### `uasp_device` — bounded 4-pipe tagged engine
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant C as Command pipe
+    participant S as Status pipe
+    participant D as Data-In / Data-Out
+    H->>C: COMMAND IU (tag T)
+    alt Dn
+        C-->>S: SENSE IU (T)
+    else Di
+        C-->>S: READ READY (T)
+        D-->>H: pull_data_in(T) …
+        D-->>S: SENSE IU (T)
+    else Do
+        C-->>S: WRITE READY (T)
+        H->>D: feed_data_out(T) …
+        D-->>S: SENSE IU (T)
+    end
+```
+
+- **Tags**: up to `k_max_tags = 8` commands can be in a data phase at once, serviced in any
+  order. Block READ/WRITE data streams straight between the caller's buffer and the store in
+  whole-block chunks. Non-block Di responses (INQUIRY, MODE SENSE, …) and Do parameter lists
+  (UNMAP) are staged in a per-tag buffer of `k_response_capacity` (136) bytes, so tags sharing
+  a LUN never clobber each other. When another tag has used the LUN, a block stream re-arms
+  its CDB with `begin()`, which only validates and records the LBA for READ/WRITE.
+- **Status pipe**: FIFO ring of `k_status_queue_depth = 24` compact entries, encoded on
+  `pull_status_iu()`. Each active tag reserves room for its final SENSE IU, so completions are
+  never dropped. When the queue is full, `feed_command_iu()` returns `queue_full` and the IU
+  is not processed.
+- **Rejections** (all reported on the Status pipe): unknown IU ID or undecodable IU → RESPONSE
+  INVALID IU (02h); tag already active → OVERLAPPED TAG ATTEMPTED (0Ah); LUN out of range or
+  multi-level → INCORRECT LUN (09h); tag table full → SENSE TASK SET FULL (28h).
+- **CHECK CONDITION** SENSE IUs carry the 18-byte fixed-format sense (70h, key, ASC/ASCQ)
+  taken from the LUN's `scsi_block_device`.
+- **Task management**: ABORT TASK (withdraws the tag's pending ready IU; an aborted task gets
+  no SENSE), ABORT TASK SET / CLEAR TASK SET / LOGICAL UNIT RESET (all tags on the LUN),
+  I_T NEXUS RESET (all tags), QUERY TASK / QUERY TASK SET (SUCCEEDED if active, else
+  COMPLETE). CLEAR ACA, QUERY ASYNC EVENT, and unknown functions → NOT SUPPORTED (04h).
+- **LUNs**: single `scsi_block_device&` or a table of up to 16 (`std::span<scsi_block_device*
+  const>`). Single-level peripheral / flat LUN addressing.
+- `on_bus_reset()` drops every tag and pending Status pipe IU.
 
 ## Tests
 
@@ -115,5 +197,14 @@ it is.
   out-of-phase CBWs, halt-failure propagation, multi-LUN, completion hooks.
 - `test_scsi_block.cpp` — plan purity and per-opcode lengths, CDB length validation,
   INQUIRY, REQUEST SENSE truncation, MODE SENSE(6/10), capacity commands, missing medium,
-  write protect, overflow, backend error mapping, non-data hooks.
-- `test_uasp_blocked.cpp` — Pipe Usage wire layout and the IU blocker.
+  write protect, overflow, backend error mapping, non-data hooks; VPD 00h/80h/83h
+  (allocation length, serial setter), Caching page 08h / 3Fh / changeable mask, READ
+  CAPACITY(10) clamping on a > 2 TB store, READ CAPACITY(16), READ(16)/WRITE(16) beyond
+  2^32 blocks and 64-bit wrap, UNMAP (streamed list, write protect, LBA range, list
+  validation, backend errors).
+- `test_uasp.cpp` — Pipe Usage descriptor; all six IU codecs (byte layout, round trip,
+  truncated / wrong-ID / reserved-tag rejection); `uasp_device` Dn/Di/Do flows, concurrent
+  out-of-order tagged READ/WRITE/READ(16), per-tag buffering, TASK SET FULL, status queue
+  bound, OVERLAPPED TAG, INCORRECT LUN, INVALID IU, CHECK CONDITION with 18-byte sense,
+  mid-stream read errors, UNMAP over UASP, ABORT TASK, ABORT TASK SET, I_T NEXUS RESET,
+  LOGICAL UNIT RESET (multi-LUN), QUERY TASK / QUERY TASK SET, unsupported TMFs, bus reset.
