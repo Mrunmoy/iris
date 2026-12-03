@@ -6,8 +6,10 @@ iris_add_module(iris_uac
     SOURCES
         descriptors.cpp
         uac.cpp
+        uac_device.cpp
+        uac_host.cpp
         midi.cpp
-    PUBLIC_DEPS iris::core iris::usb iris::device
+    PUBLIC_DEPS iris::core iris::usb iris::device iris::host
 )
 
 iris_add_tests(uac)
