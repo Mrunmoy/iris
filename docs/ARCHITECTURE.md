@@ -69,6 +69,22 @@ the lead's approval and a note in `docs/DESIGN_DECISIONS.md`.
 DD-012). `iris/usb/ch9.hpp` and `iris/usb/descriptors.hpp` are public vocabulary, not frozen
 contracts: additive constants and codecs are allowed without a design-decision entry.
 
+## Frozen M3 contracts
+
+| Header | Purpose |
+|---|---|
+| `iris/host/host_stack.hpp` | Enumerator capacities, class-driver registration, poll-driven enumeration |
+| `iris/host/host_listener.hpp` | Application attach/fail notifications |
+| `iris/host/class_driver.hpp` | Host class-driver bind/unbind hook |
+| `iris/host/bandwidth_scheduler.hpp` | Periodic FS/HS bandwidth budget (USB-HOST-002) |
+| `iris/host/hub.hpp` | Hub descriptor/port status decode + TT route helper |
+| `iris/otg/otg_descriptor.hpp` | OTG descriptor + HNP feature selectors |
+| `iris/otg/otg_fsm.hpp` | Dual-role SRP/HNP state machine surface |
+| `iris/pal/device_controller.hpp` `enter_test_mode` | Default `unsupported` (DD-011) |
+
+Drivers implement existing `pal::host_controller` / `pal::device_controller` only; no new PAL
+freeze unless a real gap appears.
+
 ### Controller model
 
 Both controller contracts are completion based, and they are designed to fit both register
