@@ -183,11 +183,9 @@ TEST(hid_report_parser, boot_keyboard_keycode_logical_max_is_unsigned_255)
 TEST(hid_report_parser, report_size_and_count_are_not_truncated)
 {
     constexpr std::array<uint8_t, 7U> desc{{
-        0x76U,
-        0x00U,
+        0x76U, 0x00U,
         0x01U, // Report Size (256) — 2-byte item
-        0x96U,
-        0x2CU,
+        0x96U, 0x2CU,
         0x01U, // Report Count (300)
         0x80U, // Input (size 0 data)
     }};
@@ -337,10 +335,7 @@ TEST(hid_report_parser, extended_usage_carries_own_page)
     constexpr std::array<uint8_t, 9U> desc{{
         0x05U,
         0x01U, // Usage Page (Generic Desktop)
-        0x0BU,
-        0xE9U,
-        0x00U,
-        0x0CU,
+        0x0BU, 0xE9U, 0x00U, 0x0CU,
         0x00U, // Usage (Consumer:Volume Increment), 4-byte
         0x81U,
         0x02U, // Input
