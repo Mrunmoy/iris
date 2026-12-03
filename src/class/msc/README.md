@@ -1,7 +1,7 @@
 # `iris::msc` — USB Mass Storage Class (BOT + UASP + SCSI block)
 
-Device-side Mass Storage Class transports (Bulk-Only and USB Attached SCSI) and the SCSI
-block command engine they share. Zero heap allocation, `-fno-exceptions -fno-rtti`, every
+Device-side Mass Storage Class transports (Bulk-Only and USB Attached SCSI), the SCSI
+block command engine they share, and a host-side Bulk-Only class driver (`msc_host`). Zero heap allocation, `-fno-exceptions -fno-rtti`, every
 error code propagated.
 
 ## Authoritative specifications
@@ -187,6 +187,43 @@ sequenceDiagram
   const>`). Single-level peripheral / flat LUN addressing.
 - `on_bus_reset()` drops every tag and pending Status pipe IU.
 
+### `msc_host` (`msc_host.hpp`) — host-side BOT class driver
+
+`iris::host::class_driver` for USB flash drives and other BOT block devices. Register it for
+`(08h, 06h, 50h)`; transfers go through `host_stack_core::submit_class_transfer()` (DD-014).
+Exactly one request is in flight, so CBW → Data → CSW ordering is strict.
+
+```mermaid
+stateDiagram-v2
+    [*] --> get_max_lun: on_bound (Bulk-IN/OUT discovered)
+    get_max_lun --> inquiry: LUN or STALL → 0 (BOT §3.2)
+    inquiry --> test_unit_ready: vendor / product / revision
+    test_unit_ready --> test_unit_ready: CHECK CONDITION → REQUEST SENSE (≤ 8 attempts)
+    test_unit_ready --> read_capacity: GOOD
+    read_capacity --> read_capacity: last LBA FFFFFFFFh → READ CAPACITY(16)
+    read_capacity --> ready
+    test_unit_ready --> failed: attempts exhausted
+    ready --> busy: read_blocks / write_blocks / request_sense / reset_recovery
+    busy --> ready: on_operation_complete
+```
+
+- **Bring-up**: Get Max LUN (STALL → `max_lun() == 0`), INQUIRY (`vendor_id()`,
+  `product_id()`, `revision()`), TEST UNIT READY with REQUEST SENSE on CHECK CONDITION
+  (bounded by `k_max_ready_attempts`, then `failed` / `not_configured`), READ CAPACITY(10) and,
+  when the last LBA is `FFFFFFFFh`, READ CAPACITY(16) (DD-016) → `block_count64()`,
+  `block_size()`, `msc_host_listener::on_ready()`.
+- **Block I/O**: `read_blocks()` (READ(10), Bulk-IN data), `write_blocks()` (WRITE(10),
+  Bulk-OUT data), `request_sense(lun)`. Asynchronous: buffers stay caller-owned until
+  `on_operation_complete()`. A failed CSW returns `io_error` (fetch sense next).
+- **CSW validation** (§6.3): 13 bytes, `USBS`, matching tag, status ≤ 2, residue ≤
+  `dCBWDataTransferLength`. Anything else, a STALLed CBW, a Phase Error, a second CSW STALL,
+  or a transport fault runs Reset Recovery and reports `transaction_error`.
+- **STALL handling**: a STALLed data stage → ClearFeature(ENDPOINT_HALT) on that pipe, then the
+  CSW (§6.7.2/§6.7.3); a STALLed CSW → clear Bulk-IN and retry the CSW once (§5.3.3 Fig. 2).
+- **Reset Recovery** (§5.3.4, also `reset_recovery()`): Bulk-Only Mass Storage Reset (FFh) →
+  ClearFeature(HALT) Bulk-IN → ClearFeature(HALT) Bulk-OUT.
+- `on_unbound()` cancels the in-flight request; the cancelled completion is absorbed.
+
 ## Tests
 
 `src/class/msc/tests/` (`test_msc`):
@@ -208,3 +245,11 @@ sequenceDiagram
   bound, OVERLAPPED TAG, INCORRECT LUN, INVALID IU, CHECK CONDITION with 18-byte sense,
   mid-stream read errors, UNMAP over UASP, ABORT TASK, ABORT TASK SET, I_T NEXUS RESET,
   LOGICAL UNIT RESET (multi-LUN), QUERY TASK / QUERY TASK SET, unsupported TMFs, bus reset.
+
+`test_msc_host_integration` — `host_stack` + `msc_host` ↔ `device_stack` + `bot_device` +
+`scsi_block_device` over `sim_bus`: full bring-up (`"IRIS    "` / `"VIRTUAL DISK    "`,
+READ CAPACITY(10)), WRITE(10) of 1,024 bytes verified in the `block_store` and READ(10)
+byte-for-byte readback, Bulk-IN STALL on an out-of-range READ (clear halt → failed CSW →
+REQUEST SENSE LBA OUT OF RANGE), invalid-CBW halt → automatic Reset Recovery, explicit
+`reset_recovery()`, Get Max LUN STALL, absent medium (bounded TUR/REQUEST SENSE), READ
+CAPACITY(16) on a 2^33-block store, disconnect while busy, and descriptor rejection.

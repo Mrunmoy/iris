@@ -15,3 +15,8 @@ iris_add_test_executable(test_hid_usage_tables
     SOURCES test_hid_usage_tables.cpp
     DEPS iris::hid
 )
+
+iris_add_test_executable(test_hid_host_integration
+    SOURCES test_hid_host_integration.cpp
+    DEPS iris::hid iris::host iris::device
+)

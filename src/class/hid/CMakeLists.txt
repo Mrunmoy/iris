@@ -7,7 +7,8 @@ iris_add_module(iris_hid
         hid.cpp
         report_parser.cpp
         boot_protocol.cpp
-    PUBLIC_DEPS iris::core iris::usb iris::device
+        hid_host.cpp
+    PUBLIC_DEPS iris::core iris::usb iris::device iris::host
 )
 
 iris_add_tests(hid)

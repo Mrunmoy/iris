@@ -10,3 +10,8 @@ iris_add_test_executable(test_msc
     DEPS
         iris::msc
 )
+
+iris_add_test_executable(test_msc_host_integration
+    SOURCES test_msc_host_integration.cpp
+    DEPS iris::msc iris::host iris::device
+)
