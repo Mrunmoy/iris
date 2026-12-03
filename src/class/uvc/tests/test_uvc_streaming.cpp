@@ -468,14 +468,15 @@ TEST_P(uvc_streaming, negotiates_streams_recovers_and_stops)
     EXPECT_FALSE(sink.metas.back().fid);
 }
 
+const char* profile_name(const ::testing::TestParamInfo<stream_profile>& param_info)
+{
+    return param_info.param.version == uvc_version::v1_1 ? "uvc11" : "uvc15";
+}
+
 INSTANTIATE_TEST_SUITE_P(uvc_profiles, uvc_streaming,
                          ::testing::Values(stream_profile{uvc_version::v1_1, true},
                                            stream_profile{uvc_version::v1_5, true}),
-                         [](const ::testing::TestParamInfo<stream_profile>& param_info)
-                         {
-                             return param_info.param.version == uvc_version::v1_1 ? "uvc11"
-                                                                                  : "uvc15";
-                         });
+                         profile_name);
 
 // USB-UVC-003: §2.4.3.3 D1 is optional; a FID toggle alone closes the previous frame.
 TEST_P(uvc_implicit_boundary, fid_toggle_without_eof_delivers_previous_frame)
