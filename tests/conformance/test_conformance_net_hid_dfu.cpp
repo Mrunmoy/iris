@@ -1153,10 +1153,7 @@ TEST(ConformanceHid, USB_HID_002_ThirtyTwoBitReportCountAndReportIdZero)
     constexpr std::array<uint8_t, 8U> desc{{
         0x75U,
         0x01U, // Report Size (1)
-        0x97U,
-        0x00U,
-        0x00U,
-        0x01U,
+        0x97U, 0x00U, 0x00U, 0x01U,
         0x00U, // Report Count (65536), 4-byte item
         0x80U, // Input
     }};
