@@ -115,7 +115,10 @@ primed on a frame, the transaction completes cleanly without stalling or retryin
 Where normative PDFs are paywalled (ANSI/INCITS 471 UAS, ANSI/INCITS SPC/SBC) or NDA-restricted
 (Synopsys DWC_otg 2.0 databook), Iris permits implementing those wire formats and register maps
 against authoritative open-source / vendor-maintained references (upstream Linux kernel headers
-and drivers `include/linux/usb/uas.h`, `include/scsi/scsi_proto.h`, `drivers/usb/dwc2/`, and
-freely published STMicroelectronics STM32F4/H7 and Xilinx UG585 Reference Manuals). Every file
-and traceability entry relying on these sources MUST cite their secondary provenance explicitly.
+and drivers `include/linux/usb/uas.h`, `include/scsi/scsi_proto.h`, `drivers/usb/storage/uas.c`,
+`drivers/usb/gadget/function/f_tcm.c`, `drivers/target/target_core_spc.c`,
+`drivers/target/target_core_sbc.c`, `drivers/usb/dwc2/`, `drivers/usb/chipidea/`, and freely
+published STMicroelectronics STM32F4/H7 RM0090/RM0433 and Xilinx Zynq-7000 UG585 Reference
+Manuals). Every file and traceability entry relying on these sources MUST cite their secondary
+provenance explicitly.
 

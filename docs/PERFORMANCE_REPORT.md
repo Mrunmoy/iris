@@ -10,22 +10,22 @@ Cross-compiled with `arm-none-eabi-g++` (`-std=c++20 -Os -fno-exceptions -fno-rt
 |---|---:|---:|---:|---:|---|
 | `libiris_usb.a` | 4,630 | 7,364 | 0 | 0 | 0 symbols |
 | `libiris_device.a` | 5,768 | 9,334 | 0 | 0 | 0 symbols |
-| `libiris_host.a` | 4,290 | 6,356 | 0 | 0 | 0 symbols |
+| `libiris_host.a` | 6,666 | 10,020 | 0 | 0 | 0 symbols |
 | `libiris_otg.a` | 1,226 | 2,104 | 0 | 0 | 0 symbols |
-| `libiris_chipidea.a` | 122 | 204 | 0 | 0 | 0 symbols |
-| `libiris_dwc2.a` | 302 | 440 | 0 | 0 | 0 symbols |
-| `libiris_msc.a` | 5,185 | 8,297 | 0 | 0 | 0 symbols |
-| `libiris_cdc.a` | 12,216 | 18,648 | 0 | 0 | 0 symbols |
-| `libiris_rndis.a` | 4,857 | 7,927 | 0 | 0 | 0 symbols |
-| `libiris_hid.a` | 3,034 | 4,826 | 0 | 0 | 0 symbols |
+| `libiris_chipidea.a` | 6,364 | 9,510 | 0 | 0 | 0 symbols |
+| `libiris_dwc2.a` | 7,566 | 11,420 | 0 | 0 | 0 symbols |
+| `libiris_msc.a` | 14,619 | 23,017 | 0 | 0 | 0 symbols |
+| `libiris_cdc.a` | 16,132 | 24,552 | 0 | 0 | 0 symbols |
+| `libiris_rndis.a` | 6,221 | 10,023 | 0 | 0 | 0 symbols |
+| `libiris_hid.a` | 5,341 | 8,345 | 0 | 0 | 0 symbols |
 | `libiris_dfu.a` | 2,018 | 3,468 | 0 | 0 | 0 symbols |
-| `libiris_uac.a` | 4,332 | 7,492 | 0 | 0 | 0 symbols |
-| `libiris_uvc.a` | 6,096 | 9,596 | 0 | 0 | 0 symbols |
+| `libiris_uac.a` | 8,045 | 13,183 | 0 | 0 | 0 symbols |
+| `libiris_uvc.a` | 10,337 | 15,987 | 0 | 0 | 0 symbols |
 | `libiris_composite.a` | 1,792 | 2,812 | 0 | 0 | 0 symbols |
 | `libiris_usbip.a` | 5,288 | 8,516 | 0 | 0 | 0 symbols |
-| **Total (All 15 Archives)** | **61,156 B (59.7 KiB)** | **97,384 B (95.1 KiB)** | **0 B** | **0 B** | **0 symbols** |
+| **Total (All 15 Archives)** | **102,013 B (99.6 KiB)** | **159,655 B (155.9 KiB)** | **0 B** | **0 B** | **0 symbols** |
 
-*Note: Individual deployments link only the needed class libraries (`-Wl,--gc-sections`). For example, a minimal USB Device + CDC ACM firmware links `libiris_usb.a` + `libiris_device.a` + the ACM subset of `libiris_cdc.a` (~12 KiB Flash on Cortex-M4F).*
+*Note: All 15 archives combined (full Device + Host stacks, both ChipIdea and DWC2 HCD/DCD hardware drivers, UASP + BOT + SCSI, all Host & Device class drivers, UAC/UVC streaming, Composite/IAD, OTG 2.0, and USB/IP) fit under **100 KiB Flash** on ARM Cortex-M4F. Individual deployments link only the needed subset via `-Wl,--gc-sections` (e.g., a DWC2 USB Device + CDC ACM firmware links ~18 KiB Flash).*
 
 ## 2. Wire Codec Microbenchmarks (x86_64, GCC 11.4.0, `-O3` Release)
 
