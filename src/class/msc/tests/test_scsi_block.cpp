@@ -4,7 +4,9 @@
 /// @file test_scsi_block.cpp
 /// @brief SCSI block engine tests (USB-SCSI-001).
 /// @note Specs: USB-MSC-BOOT-1.0 §3–§4, USB-MSC-UFI-1.0 §4.5/§4.10, T10-SCSI-OPCODES,
-///       T10-SCSI-ASC.
+///       T10-SCSI-ASC. SPC/SBC extras (VPD, Caching page, LBA64, UNMAP) are checked against the
+///       DD-016 secondary references (`include/scsi/scsi_proto.h`, `f_mass_storage.c`,
+///       `f_tcm.c` / target core) because ANSI/INCITS SPC and SBC are paywalled.
 
 #include "iris/class/msc/scsi_block.hpp"
 #include "iris/core/error.hpp"
@@ -15,15 +17,22 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using iris::core::error;
 using iris::msc::scsi_block_device;
 using iris::msc::scsi_command_plan;
 using iris::msc::scsi_command_result;
+using iris::msc::test::be32;
+using iris::msc::test::be64;
 using iris::msc::test::cdb10;
+using iris::msc::test::cdb16;
 using iris::msc::test::cdb6;
 using iris::msc::test::ram_store;
+using iris::msc::test::sparse_store;
+using iris::msc::test::unmap_list;
 namespace msc = iris::msc;
 
 using data_dir = scsi_command_plan::data_dir;
@@ -85,8 +94,8 @@ TEST_F(scsi_block_test, plan_reports_direction_and_exact_length)
         {{inq0.begin(), inq0.end()}, data_dir::none, 0U},
         {{sense18.begin(), sense18.end()}, data_dir::in, 18U},
         {{sense252.begin(), sense252.end()}, data_dir::in, 18U},
-        {{ms6.begin(), ms6.end()}, data_dir::in, 36U},
-        {{ms10.begin(), ms10.end()}, data_dir::in, 40U},
+        {{ms6.begin(), ms6.end()}, data_dir::in, 56U},   // 4 + 32 (05h) + 20 (08h).
+        {{ms10.begin(), ms10.end()}, data_dir::in, 40U}, // Boot §4.1.1: 8 + 32 (05h).
         {{rfc.begin(), rfc.end()}, data_dir::in, 12U},
         {{rc.begin(), rc.end()}, data_dir::in, 8U},
         {{rd.begin(), rd.end()}, data_dir::in, 2048U},
@@ -197,10 +206,11 @@ TEST_F(scsi_block_test, inquiry_honours_allocation_length)
     EXPECT_EQ(data[8], 0xEEU); // Untouched beyond the allocation length.
 }
 
-TEST_F(scsi_block_test, inquiry_evpd_rejected)
+TEST_F(scsi_block_test, inquiry_page_code_without_evpd_rejected)
 {
+    // SPC (DD-016, target_core_spc.c): PAGE CODE must be zero when EVPD is zero.
     std::array<uint8_t, 6U> cdb = cdb6(msc::k_scsi_inquiry, 36U);
-    cdb[1] = 0x01U;
+    cdb[2] = msc::k_vpd_unit_serial;
     EXPECT_FALSE(scsi.plan(cdb).valid_cdb);
     std::array<uint8_t, 36U> data{};
     EXPECT_FALSE(scsi.execute(cdb, data).success);
@@ -253,7 +263,7 @@ TEST_F(scsi_block_test, truncated_request_sense_keeps_additional_length_field)
 TEST_F(scsi_block_test, mode_sense_10_header_and_flexible_disk_page)
 {
     std::array<uint8_t, 64U> data{};
-    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_mode_sense_10, 0U, 0x28U, 0x3FU);
+    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_mode_sense_10, 0U, 0x28U, 0x05U);
     const scsi_command_result result = scsi.execute(cdb, data);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.data_length, 40U);
@@ -295,9 +305,9 @@ TEST_F(scsi_block_test, mode_sense_10_honours_allocation_length)
 TEST_F(scsi_block_test, mode_sense_unsupported_page_and_saved_values)
 {
     std::array<uint8_t, 64U> data{};
-    const std::array<uint8_t, 10U> caching = cdb10(msc::k_scsi_mode_sense_10, 0U, 0x40U, 0x08U);
-    EXPECT_FALSE(scsi.plan(caching).valid_cdb);
-    EXPECT_FALSE(scsi.execute(caching, data).success);
+    const std::array<uint8_t, 10U> control = cdb10(msc::k_scsi_mode_sense_10, 0U, 0x40U, 0x0AU);
+    EXPECT_FALSE(scsi.plan(control).valid_cdb);
+    EXPECT_FALSE(scsi.execute(control, data).success);
     expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_invalid_field);
 
     const std::array<uint8_t, 10U> saved = cdb10(msc::k_scsi_mode_sense_10, 0U, 0x40U, 0xFFU);
@@ -326,7 +336,7 @@ TEST_F(scsi_block_test, mode_sense_6_write_protect_and_allocation)
     const scsi_command_result result = scsi.execute(cdb, data);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.data_length, 4U);
-    EXPECT_EQ(data[0], 35U); // 4 + 32 - 1.
+    EXPECT_EQ(data[0], 55U); // 4 + 32 + 20 - 1.
     EXPECT_EQ(data[2], 0x80U);
 }
 
@@ -593,4 +603,478 @@ TEST_F(scsi_block_test, unknown_opcode_sets_sense)
     const scsi_command_result result = scsi.execute(cdb, data);
     EXPECT_FALSE(result.success);
     expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_invalid_command);
+}
+
+// ── INQUIRY VPD (DD-016: target_core_spc.c) ─────────────────
+
+namespace
+{
+
+std::array<uint8_t, 6U> vpd_cdb(const uint8_t page, const uint16_t allocation)
+{
+    return std::array<uint8_t, 6U>{msc::k_scsi_inquiry,
+                                   0x01U,
+                                   page,
+                                   static_cast<uint8_t>((allocation >> 8U) & 0xFFU),
+                                   static_cast<uint8_t>(allocation & 0xFFU),
+                                   0U};
+}
+
+} // namespace
+
+TEST_F(scsi_block_test, vpd_supported_pages)
+{
+    std::array<uint8_t, 32U> data{};
+    data.fill(0xEEU);
+    const std::array<uint8_t, 6U> cdb = vpd_cdb(msc::k_vpd_supported_pages, 255U);
+    const scsi_command_plan planned = scsi.plan(cdb);
+    EXPECT_EQ(planned.direction, data_dir::in);
+    EXPECT_EQ(planned.device_length, 7U);
+    const scsi_command_result result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 7U);
+    const std::array<uint8_t, 7U> expected{0x00U, 0x00U, 0x00U, 0x03U, 0x00U, 0x80U, 0x83U};
+    for (size_t i = 0U; i < expected.size(); ++i)
+    {
+        EXPECT_EQ(data[i], expected[i]) << "byte " << i;
+    }
+    EXPECT_EQ(data[7], 0xEEU);
+}
+
+TEST_F(scsi_block_test, vpd_unit_serial_number_default_and_configured)
+{
+    std::array<uint8_t, 64U> data{};
+    const std::array<uint8_t, 6U> cdb = vpd_cdb(msc::k_vpd_unit_serial, 255U);
+    scsi_command_result result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    const std::string_view def = "IRIS-MSC-0000001";
+    ASSERT_EQ(result.data_length, 4U + def.size());
+    EXPECT_EQ(data[0], 0x00U);
+    EXPECT_EQ(data[1], 0x80U);
+    EXPECT_EQ(data[2], 0x00U);
+    EXPECT_EQ(data[3], def.size());
+    for (size_t i = 0U; i < def.size(); ++i)
+    {
+        EXPECT_EQ(data[4U + i], static_cast<uint8_t>(def[i]));
+    }
+
+    ASSERT_EQ(scsi.set_serial_number("SN42"), error::ok);
+    EXPECT_EQ(scsi.serial_number(), "SN42");
+    EXPECT_EQ(scsi.plan(cdb).device_length, 8U);
+    result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 8U);
+    EXPECT_EQ(data[3], 4U);
+    EXPECT_EQ(data[4], 'S');
+    EXPECT_EQ(data[7], '2');
+}
+
+TEST_F(scsi_block_test, serial_number_setter_validates)
+{
+    EXPECT_EQ(scsi.set_serial_number(""), error::invalid_length);
+    EXPECT_EQ(scsi.set_serial_number("0123456789ABCDEF0123456789ABCDEF0"), error::invalid_length);
+    EXPECT_EQ(scsi.set_serial_number(std::string_view{"AB\x01", 3U}), error::invalid_argument);
+    EXPECT_EQ(scsi.serial_number(), "IRIS-MSC-0000001");
+    EXPECT_EQ(scsi.set_serial_number("0123456789ABCDEF0123456789ABCDEF"), error::ok);
+}
+
+TEST_F(scsi_block_test, vpd_device_identification_t10_vendor_designator)
+{
+    std::array<uint8_t, 64U> data{};
+    const std::array<uint8_t, 6U> cdb = vpd_cdb(msc::k_vpd_device_id, 255U);
+    const scsi_command_result result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 32U);
+    EXPECT_EQ(data[1], 0x83U);
+    EXPECT_EQ(data[2], 0x00U);
+    EXPECT_EQ(data[3], 28U);   // Page length.
+    EXPECT_EQ(data[4], 0x02U); // Protocol 0, CODE SET 2 (ASCII).
+    EXPECT_EQ(data[5], 0x01U); // PIV 0, ASSOCIATION 0, TYPE 1 (T10 vendor ID).
+    EXPECT_EQ(data[6], 0x00U);
+    EXPECT_EQ(data[7], 24U); // Designator length.
+    const std::string_view designator = "IRIS    VIRTUAL DISK    ";
+    for (size_t i = 0U; i < designator.size(); ++i)
+    {
+        EXPECT_EQ(data[8U + i], static_cast<uint8_t>(designator[i])) << "byte " << i;
+    }
+}
+
+TEST_F(scsi_block_test, vpd_unknown_page_rejected)
+{
+    const std::array<uint8_t, 6U> cdb = vpd_cdb(0xB0U, 255U);
+    EXPECT_FALSE(scsi.plan(cdb).valid_cdb);
+    std::array<uint8_t, 64U> data{};
+    EXPECT_FALSE(scsi.execute(cdb, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_invalid_field);
+}
+
+TEST_F(scsi_block_test, vpd_honours_allocation_length_in_plan_and_stream)
+{
+    const std::array<uint8_t, 6U> cdb = vpd_cdb(msc::k_vpd_device_id, 6U);
+    const scsi_command_plan planned = scsi.plan(cdb);
+    EXPECT_EQ(planned.device_length, 6U);
+    const scsi_command_result started = scsi.begin(cdb);
+    ASSERT_TRUE(started.success);
+    EXPECT_EQ(started.data_length, 6U);
+    std::array<uint8_t, 6U> data{};
+    ASSERT_EQ(scsi.read_chunk(0U, std::span<uint8_t>{data}.first(4U)), error::ok);
+    ASSERT_EQ(scsi.read_chunk(4U, std::span<uint8_t>{data}.subspan(4U)), error::ok);
+    EXPECT_EQ(data[1], 0x83U);
+    EXPECT_EQ(data[3], 28U); // Page length reports the full page despite truncation.
+    EXPECT_EQ(data[5], 0x01U);
+    std::array<uint8_t, 1U> extra{};
+    EXPECT_EQ(scsi.read_chunk(6U, extra), error::invalid_argument);
+
+    const std::array<uint8_t, 6U> none = vpd_cdb(msc::k_vpd_supported_pages, 0U);
+    EXPECT_EQ(scsi.plan(none).direction, data_dir::none);
+}
+
+// ── Caching mode page (DD-016: f_mass_storage.c do_mode_sense) ──
+
+TEST_F(scsi_block_test, mode_sense_caching_page_reports_wce)
+{
+    std::array<uint8_t, 64U> data{};
+    const std::array<uint8_t, 10U> ms10 = cdb10(msc::k_scsi_mode_sense_10, 0U, 0xFFU, 0x08U);
+    scsi_command_result result = scsi.execute(ms10, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 28U);
+    EXPECT_EQ(data[1], 26U); // 8 + 20 - 2.
+    EXPECT_EQ(data[8], 0x08U);
+    EXPECT_EQ(data[9], 0x12U);
+    EXPECT_EQ(data[10], 0x00U); // WCE clear, RCD clear.
+    for (size_t i = 11U; i < 28U; ++i)
+    {
+        EXPECT_EQ(data[i], 0U) << "byte " << i;
+    }
+
+    store.write_cache = true;
+    const std::array<uint8_t, 6U> ms6 = cdb6(msc::k_scsi_mode_sense_6, 0xFFU, 0x08U);
+    result = scsi.execute(ms6, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 24U);
+    EXPECT_EQ(data[0], 23U);
+    EXPECT_EQ(data[4], 0x08U);
+    EXPECT_EQ(data[5], 0x12U);
+    EXPECT_EQ(data[6], msc::k_caching_wce_bit);
+}
+
+TEST_F(scsi_block_test, mode_sense_6_all_pages_in_page_code_order)
+{
+    store.write_cache = true;
+    std::array<uint8_t, 80U> data{};
+    const std::array<uint8_t, 6U> cdb = cdb6(msc::k_scsi_mode_sense_6, 0xFFU, 0x3FU);
+    const scsi_command_result result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 56U);
+    EXPECT_EQ(data[0], 55U);
+    EXPECT_EQ(data[3], 0U); // Block Descriptor Length.
+    EXPECT_EQ(data[4], msc::k_mode_page_flexible_disk);
+    EXPECT_EQ(data[5], 0x1EU);
+    EXPECT_EQ(data[36], msc::k_mode_page_caching);
+    EXPECT_EQ(data[37], 0x12U);
+    EXPECT_EQ(data[38], msc::k_caching_wce_bit);
+
+    // DBD set: no block descriptors are ever returned, so the layout is identical.
+    std::array<uint8_t, 6U> dbd = cdb;
+    dbd[1] = 0x08U;
+    std::array<uint8_t, 80U> without{};
+    ASSERT_TRUE(scsi.execute(dbd, without).success);
+    EXPECT_EQ(without, data);
+}
+
+TEST_F(scsi_block_test, mode_sense_10_all_pages_stays_boot_conformant)
+{
+    // USB-MSC-BOOT-1.0 §4.1.1: 28h bytes, Mode Data Length 26h, FDMP only.
+    store.write_cache = true;
+    std::array<uint8_t, 80U> data{};
+    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_mode_sense_10, 0U, 0xFFU, 0x3FU);
+    const scsi_command_result result = scsi.execute(cdb, data);
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.data_length, 40U);
+    EXPECT_EQ(data[1], 0x26U);
+    EXPECT_EQ(data[8], msc::k_mode_page_flexible_disk);
+}
+
+TEST_F(scsi_block_test, mode_sense_caching_changeable_mask_is_zero)
+{
+    store.write_cache = true;
+    std::array<uint8_t, 64U> data{};
+    data.fill(0xEEU);
+    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_mode_sense_10, 0U, 0xFFU, 0x48U);
+    ASSERT_TRUE(scsi.execute(cdb, data).success);
+    EXPECT_EQ(data[8], 0x08U);
+    EXPECT_EQ(data[9], 0x12U);
+    for (size_t i = 10U; i < 28U; ++i)
+    {
+        EXPECT_EQ(data[i], 0U) << "byte " << i;
+    }
+}
+
+// ── LBA64 (DD-016: scsi_proto.h, target_core_sbc.c) ─────────
+
+TEST_F(scsi_block_test, read_capacity_10_clamps_beyond_32_bit_lba)
+{
+    sparse_store big{};
+    scsi_block_device engine{big};
+    std::array<uint8_t, 8U> data{};
+    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_read_capacity_10, 0U, 0U);
+    ASSERT_TRUE(engine.execute(cdb, data).success);
+    EXPECT_EQ(be32(data, 0U), 0xFFFFFFFFU);
+    EXPECT_EQ(be32(data, 4U), 512U);
+
+    // Exactly 2^32 blocks: last LBA FFFFFFFFh still needs READ CAPACITY(16).
+    sparse_store edge{1ULL << 32U};
+    scsi_block_device edge_engine{edge};
+    ASSERT_TRUE(edge_engine.execute(cdb, data).success);
+    EXPECT_EQ(be32(data, 0U), 0xFFFFFFFFU);
+}
+
+TEST_F(scsi_block_test, read_capacity_16_reports_64_bit_geometry)
+{
+    sparse_store big{};
+    scsi_block_device engine{big};
+    std::array<uint8_t, 32U> data{};
+    data.fill(0xEEU);
+    const std::array<uint8_t, 16U> cdb =
+        cdb16(msc::k_scsi_service_action_in_16, 0U, 32U, msc::k_sai_read_capacity_16);
+    const scsi_command_plan planned = engine.plan(cdb);
+    EXPECT_EQ(planned.direction, data_dir::in);
+    EXPECT_EQ(planned.device_length, 32U);
+    ASSERT_TRUE(engine.execute(cdb, data).success);
+    EXPECT_EQ(be64(data, 0U), (1ULL << 33U) - 1U);
+    EXPECT_EQ(be32(data, 8U), 512U);
+    for (size_t i = 12U; i < 32U; ++i)
+    {
+        EXPECT_EQ(data[i], 0U) << "byte " << i;
+    }
+
+    // Small store through the default block_count64() forwarding.
+    ASSERT_TRUE(scsi.execute(cdb, data).success);
+    EXPECT_EQ(be64(data, 0U), 15U);
+}
+
+TEST_F(scsi_block_test, read_capacity_16_allocation_and_validation)
+{
+    const std::array<uint8_t, 16U> short_alloc =
+        cdb16(msc::k_scsi_service_action_in_16, 0U, 12U, msc::k_sai_read_capacity_16);
+    EXPECT_EQ(scsi.plan(short_alloc).device_length, 12U);
+    const std::array<uint8_t, 16U> huge_alloc =
+        cdb16(msc::k_scsi_service_action_in_16, 0U, 0x10000U, msc::k_sai_read_capacity_16);
+    EXPECT_EQ(scsi.plan(huge_alloc).device_length, 32U);
+    const std::array<uint8_t, 16U> zero =
+        cdb16(msc::k_scsi_service_action_in_16, 0U, 0U, msc::k_sai_read_capacity_16);
+    EXPECT_EQ(scsi.plan(zero).direction, data_dir::none);
+
+    std::array<uint8_t, 32U> data{};
+    const std::array<uint8_t, 16U> bad_sa = cdb16(msc::k_scsi_service_action_in_16, 0U, 32U, 0x11U);
+    EXPECT_FALSE(scsi.plan(bad_sa).valid_cdb);
+    EXPECT_FALSE(scsi.execute(bad_sa, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_invalid_field);
+
+    const std::array<uint8_t, 10U> short_cdb{msc::k_scsi_service_action_in_16, 0x10U};
+    EXPECT_FALSE(scsi.plan(short_cdb).valid_cdb);
+
+    store.present = false;
+    const std::array<uint8_t, 16U> ok =
+        cdb16(msc::k_scsi_service_action_in_16, 0U, 32U, msc::k_sai_read_capacity_16);
+    EXPECT_FALSE(scsi.execute(ok, data).success);
+    expect_sense(msc::k_sense_key_not_ready, msc::k_asc_medium_not_present);
+}
+
+TEST_F(scsi_block_test, read_16_write_16_round_trip)
+{
+    std::vector<uint8_t> payload(1024U);
+    for (size_t i = 0U; i < payload.size(); ++i)
+    {
+        payload[i] = static_cast<uint8_t>(i * 7U);
+    }
+    const std::array<uint8_t, 16U> wr = cdb16(msc::k_scsi_write_16, 3U, 2U);
+    EXPECT_EQ(scsi.plan(wr).direction, data_dir::out);
+    ASSERT_TRUE(scsi.execute(wr, payload).success);
+    EXPECT_EQ(store.data[3U * 512U], payload[0]);
+    EXPECT_EQ(store.data[(5U * 512U) - 1U], payload[1023]);
+
+    std::vector<uint8_t> back(1024U);
+    const std::array<uint8_t, 16U> rd = cdb16(msc::k_scsi_read_16, 3U, 2U);
+    const scsi_command_result result = scsi.execute(rd, back);
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.data_length, 1024U);
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(scsi_block_test, read_16_write_16_beyond_32_bit_lba_use_lba64_hooks)
+{
+    sparse_store big{};
+    scsi_block_device engine{big};
+    const uint64_t lba = 0x123456789ULL;
+    std::vector<uint8_t> payload(1024U, 0x5AU);
+    payload[600] = 0xA5U;
+    const std::array<uint8_t, 16U> wr = cdb16(msc::k_scsi_write_16, lba, 2U);
+    ASSERT_TRUE(engine.execute(wr, payload).success);
+    ASSERT_EQ(big.blocks.count(lba + 1U), 1U);
+    EXPECT_EQ(big.blocks[lba + 1U][600U - 512U], 0xA5U);
+
+    // Streamed in two block-sized chunks.
+    const std::array<uint8_t, 16U> rd = cdb16(msc::k_scsi_read_16, lba, 2U);
+    const scsi_command_result started = engine.begin(rd);
+    ASSERT_TRUE(started.success);
+    EXPECT_TRUE(engine.streaming_blocks());
+    std::vector<uint8_t> back(1024U);
+    const std::span<uint8_t> all{back};
+    ASSERT_EQ(engine.read_chunk(0U, all.first(512U)), error::ok);
+    ASSERT_EQ(engine.read_chunk(512U, all.subspan(512U)), error::ok);
+    EXPECT_EQ(back, payload);
+
+    // The last addressable block is reachable; one past it is not.
+    const uint64_t last = big.block_count64() - 1U;
+    std::array<uint8_t, 512U> block{};
+    EXPECT_TRUE(engine.execute(cdb16(msc::k_scsi_read_16, last, 1U), block).success);
+    EXPECT_FALSE(engine.execute(cdb16(msc::k_scsi_read_16, last, 2U), block).success);
+    EXPECT_EQ(engine.asc(), msc::k_asc_lba_out_of_range);
+}
+
+TEST_F(scsi_block_test, read_16_rejects_lba_overflow_and_range)
+{
+    std::array<uint8_t, 2048U> data{};
+    // LBA + count wraps 64 bits: must not pass the bounds check.
+    const std::array<uint8_t, 16U> wrap = cdb16(msc::k_scsi_read_16, 0xFFFFFFFFFFFFFFFEULL, 4U);
+    EXPECT_FALSE(scsi.plan(wrap).valid_cdb);
+    EXPECT_FALSE(scsi.execute(wrap, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_lba_out_of_range);
+
+    const std::array<uint8_t, 16U> high = cdb16(msc::k_scsi_read_16, 1ULL << 32U, 1U);
+    EXPECT_FALSE(scsi.execute(high, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_lba_out_of_range);
+    EXPECT_EQ(store.read_calls, 0);
+
+    const std::array<uint8_t, 10U> short_cdb{
+        msc::k_scsi_read_16, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    EXPECT_FALSE(scsi.plan(short_cdb).valid_cdb);
+
+    const std::array<uint8_t, 16U> zero = cdb16(msc::k_scsi_read_16, 0U, 0U);
+    EXPECT_EQ(scsi.plan(zero).direction, data_dir::none);
+    EXPECT_TRUE(scsi.plan(zero).valid_cdb);
+}
+
+TEST_F(scsi_block_test, write_16_write_protect_and_medium)
+{
+    std::array<uint8_t, 512U> data{};
+    const std::array<uint8_t, 16U> wr = cdb16(msc::k_scsi_write_16, 0U, 1U);
+    store.write_protected = true;
+    EXPECT_FALSE(scsi.execute(wr, data).success);
+    expect_sense(msc::k_sense_key_data_protect, msc::k_asc_write_protected);
+    store.write_protected = false;
+    store.present = false;
+    EXPECT_FALSE(scsi.execute(wr, data).success);
+    expect_sense(msc::k_sense_key_not_ready, msc::k_asc_medium_not_present);
+    EXPECT_EQ(store.write_calls, 0);
+}
+
+// ── UNMAP (DD-016: target_core_sbc.c sbc_execute_unmap) ─────
+
+TEST_F(scsi_block_test, unmap_calls_store_per_descriptor)
+{
+    std::vector<uint8_t> list = unmap_list({{2U, 3U}, {9U, 0U}, {10U, 6U}});
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    const scsi_command_plan planned = scsi.plan(cdb);
+    EXPECT_EQ(planned.direction, data_dir::out);
+    EXPECT_EQ(planned.device_length, 56U);
+    ASSERT_TRUE(scsi.execute(cdb, list).success);
+    ASSERT_EQ(store.unmaps.size(), 2U); // Zero-count descriptor is skipped.
+    EXPECT_EQ(store.unmaps[0], (std::pair<uint64_t, uint32_t>{2U, 3U}));
+    EXPECT_EQ(store.unmaps[1], (std::pair<uint64_t, uint32_t>{10U, 6U}));
+}
+
+TEST_F(scsi_block_test, unmap_streams_parameter_list_in_pieces)
+{
+    std::vector<uint8_t> list = unmap_list({{1U, 1U}});
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    const scsi_command_result started = scsi.begin(cdb);
+    ASSERT_TRUE(started.success);
+    EXPECT_FALSE(started.data_in);
+    EXPECT_EQ(scsi.transfer_granularity(), 1U);
+    const std::span<const uint8_t> all{list};
+    ASSERT_EQ(scsi.write_chunk(0U, all.first(5U)), error::ok);
+    EXPECT_TRUE(store.unmaps.empty());
+    ASSERT_EQ(scsi.write_chunk(5U, all.subspan(5U)), error::ok);
+    ASSERT_EQ(store.unmaps.size(), 1U);
+    EXPECT_EQ(scsi.write_chunk(0U, all.first(1U)), error::invalid_state);
+}
+
+TEST_F(scsi_block_test, unmap_zero_length_is_dn_and_succeeds)
+{
+    const std::array<uint8_t, 10U> cdb = cdb10(msc::k_scsi_unmap, 0U, 0U);
+    const scsi_command_plan planned = scsi.plan(cdb);
+    EXPECT_TRUE(planned.valid_cdb);
+    EXPECT_EQ(planned.direction, data_dir::none);
+    EXPECT_TRUE(scsi.execute(cdb, {}).success);
+    EXPECT_TRUE(store.unmaps.empty());
+}
+
+TEST_F(scsi_block_test, unmap_write_protected)
+{
+    store.write_protected = true;
+    std::vector<uint8_t> list = unmap_list({{0U, 1U}});
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    EXPECT_FALSE(scsi.plan(cdb).valid_cdb);
+    EXPECT_FALSE(scsi.execute(cdb, list).success);
+    expect_sense(msc::k_sense_key_data_protect, msc::k_asc_write_protected);
+    EXPECT_TRUE(store.unmaps.empty());
+}
+
+TEST_F(scsi_block_test, unmap_lba_out_of_range_has_no_effect)
+{
+    // Second descriptor runs past the 16-block store; the first must not be applied either.
+    std::vector<uint8_t> list = unmap_list({{0U, 2U}, {15U, 2U}});
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    EXPECT_TRUE(scsi.plan(cdb).valid_cdb); // Only detectable after the data phase.
+    EXPECT_FALSE(scsi.execute(cdb, list).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_lba_out_of_range);
+    EXPECT_TRUE(store.unmaps.empty());
+
+    std::vector<uint8_t> wrap = unmap_list({{0xFFFFFFFFFFFFFFFFULL, 2U}});
+    const std::array<uint8_t, 10U> wrap_cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(wrap.size()));
+    EXPECT_FALSE(scsi.execute(wrap_cdb, wrap).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_lba_out_of_range);
+}
+
+TEST_F(scsi_block_test, unmap_parameter_list_validation)
+{
+    std::array<uint8_t, 256U> data{};
+    const std::array<uint8_t, 10U> tiny = cdb10(msc::k_scsi_unmap, 0U, 7U);
+    EXPECT_FALSE(scsi.execute(tiny, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_parameter_list_length);
+
+    const std::array<uint8_t, 10U> huge = cdb10(
+        msc::k_scsi_unmap, 0U, static_cast<uint16_t>(scsi_block_device::k_response_capacity + 1U));
+    EXPECT_FALSE(scsi.plan(huge).valid_cdb);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_parameter_list_length);
+
+    std::array<uint8_t, 10U> anchor = cdb10(msc::k_scsi_unmap, 0U, 24U);
+    anchor[1] = 0x01U;
+    EXPECT_FALSE(scsi.execute(anchor, data).success);
+    expect_sense(msc::k_sense_key_illegal_request, msc::k_asc_invalid_field);
+
+    // Descriptor data length larger than the list is truncated to the bytes received.
+    std::vector<uint8_t> list = unmap_list({{4U, 1U}});
+    list[3] = 0xF0U;
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    EXPECT_TRUE(scsi.execute(cdb, list).success);
+    ASSERT_EQ(store.unmaps.size(), 1U);
+}
+
+TEST_F(scsi_block_test, unmap_backend_error_maps_to_sense)
+{
+    store.unmap_error = error::io_error;
+    std::vector<uint8_t> list = unmap_list({{0U, 1U}});
+    const std::array<uint8_t, 10U> cdb =
+        cdb10(msc::k_scsi_unmap, 0U, static_cast<uint16_t>(list.size()));
+    EXPECT_FALSE(scsi.execute(cdb, list).success);
+    expect_sense(msc::k_sense_key_medium_error, msc::k_asc_write_error);
 }

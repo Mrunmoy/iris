@@ -6,7 +6,7 @@ iris_add_test_executable(test_msc
         test_bot_cbw.cpp
         test_bot_device.cpp
         test_scsi_block.cpp
-        test_uasp_blocked.cpp
+        test_uasp.cpp
     DEPS
         iris::msc
 )

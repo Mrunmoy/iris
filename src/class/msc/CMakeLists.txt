@@ -6,6 +6,7 @@ iris_add_module(iris_msc
     SOURCES
         bot.cpp
         scsi_block.cpp
+        uasp.cpp
     PUBLIC_DEPS iris::core iris::usb iris::device
 )
 
