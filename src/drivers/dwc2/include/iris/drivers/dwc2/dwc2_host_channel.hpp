@@ -3,6 +3,8 @@
 
 /// @file dwc2_host_channel.hpp
 /// @brief Program a DWC2 host channel into a fake MMIO block.
+/// @note DD-016 secondary provenance: ST RM0090/RM0433 OTG_FS/OTG_HS register chapters;
+/// upstream Linux drivers/usb/dwc2/{hw.h,hcd.c,gadget.c}. See the module README.md.
 
 #pragma once
 

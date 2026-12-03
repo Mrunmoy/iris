@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+/// @file test_dwc2_hcd_dcd.cpp
+/// @brief Register-level DWC2 DMA hardware emulator and real device-stack integration.
+/// @note DD-016 secondary provenance: ST RM0090/RM0433 OTG_FS/OTG_HS register chapters;
+/// upstream Linux drivers/usb/dwc2/{hw.h,hcd.c,gadget.c}. USB-CH9-001..004, USB-HOST-001,
+/// USB-XFER-002; USB-2.0 §5.5.5, §9.4.6 and DD-009 completion ownership.
+#include "iris/device/device_stack.hpp"
+#include "iris/drivers/dwc2/dwc2_dcd.hpp"
+#include "iris/drivers/dwc2/dwc2_hcd.hpp"
+#include "iris/usb/setup_packet.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <span>
+
+namespace
+{
+using namespace iris::drivers::dwc2;
+using iris::core::error;
+using iris::core::result;
+namespace pal = iris::pal;
+namespace usb = iris::usb;
+
+// ── register-level hardware ──────────────────────────────────
+class hardware final : public dwc2_mmio
+{
+public:
+    struct write
+    {
+        uint32_t offset;
+        uint32_t value;
+    };
+    std::array<uint32_t, 1024U> regs{};
+    std::array<write, 8192U> writes{};
+    std::array<const void*, 128U> mappings{};
+    size_t write_count{0U};
+    size_t mapping_count{0U};
+    uint32_t elapsed_us{0U};
+    bool reset_stuck{false};
+    bool idle{true};
+
+    [[nodiscard]] uint32_t read32(uint32_t offset) noexcept override
+    {
+        if (offset == 0x010U)
+        {
+            return (idle ? 0x80000000U : 0U) | (reset_stuck ? regs[offset / 4U] : 0U);
+        }
+        if (offset == 0x014U)
+        {
+            uint32_t value = regs[offset / 4U];
+            if (read32(0x414U) != 0U)
+            {
+                value |= 1U << 25U;
+            }
+            if ((regs[0x440U / 4U] & 0x2AU) != 0U)
+            {
+                value |= 1U << 24U;
+            }
+            const uint32_t endpoints = read32(0x818U);
+            if ((endpoints & 0xFFFFU) != 0U)
+            {
+                value |= 1U << 18U;
+            }
+            if ((endpoints & 0xFFFF0000U) != 0U)
+            {
+                value |= 1U << 19U;
+            }
+            return value;
+        }
+        if (offset == 0x414U)
+        {
+            uint32_t value = 0U;
+            for (uint8_t channel = 0U; channel < 16U; ++channel)
+            {
+                if ((regs[hcint(channel) / 4U] & regs[hcintmsk(channel) / 4U]) != 0U)
+                {
+                    value |= 1U << channel;
+                }
+            }
+            return value & regs[0x418U / 4U];
+        }
+        if (offset == 0x818U)
+        {
+            uint32_t value = 0U;
+            for (uint8_t ep = 0U; ep < 8U; ++ep)
+            {
+                if ((regs[diepint(ep) / 4U] & regs[0x810U / 4U]) != 0U)
+                {
+                    value |= 1U << ep;
+                }
+                if ((regs[doepint(ep) / 4U] & regs[0x814U / 4U]) != 0U)
+                {
+                    value |= 1U << (ep + 16U);
+                }
+            }
+            return value & regs[0x81CU / 4U];
+        }
+        return regs[offset / 4U];
+    }
+    void write32(uint32_t offset, uint32_t value) noexcept override
+    {
+        if (write_count < writes.size())
+        {
+            writes[write_count++] = {offset, value};
+        }
+        uint32_t& reg = regs[offset / 4U];
+        if (offset == 0x440U)
+        {
+            // PENA is write-one-to-disable; change bits are W1C, status bits read-only.
+            reg &= ~(value & 0x2EU);
+            reg = (reg & ~0x1100U) | (value & 0x1100U);
+            return;
+        }
+        if (offset == 0x014U || (offset >= 0x508U && offset < 0x700U && (offset & 0x1FU) == 8U) ||
+            (offset >= 0x908U && offset < 0xC00U && (offset & 0x1FU) == 8U))
+        {
+            reg &= ~value;
+            return;
+        }
+        reg = value;
+        if (offset >= 0x500U && offset < 0x700U && (offset & 0x1FU) == 0U &&
+            (value & 0xC0000000U) == 0xC0000000U)
+        {
+            reg &= ~0x80000000U;
+            regs[(offset + 8U) / 4U] |= 2U;
+        }
+        if (offset >= 0x900U && offset < 0xC00U && (offset & 0x1FU) == 0U &&
+            (value & 0x40000000U) != 0U)
+        {
+            reg &= ~0xC0000000U;
+            regs[(offset + 8U) / 4U] |= 2U;
+        }
+    }
+    [[nodiscard]] uint32_t to_dma(const void* pointer) noexcept override
+    {
+        for (size_t index = 0U; index < mapping_count; ++index)
+        {
+            if (mappings[index] == pointer)
+            {
+                return static_cast<uint32_t>(index + 1U);
+            }
+        }
+        if (mapping_count >= mappings.size())
+        {
+            ADD_FAILURE() << "DMA table exhausted";
+            return 0U;
+        }
+        mappings[mapping_count++] = pointer;
+        return static_cast<uint32_t>(mapping_count);
+    }
+    void delay_us(uint32_t time) noexcept override
+    {
+        elapsed_us += time;
+    }
+    [[nodiscard]] uint8_t* dma(uint32_t offset) noexcept
+    {
+        const uint32_t token = regs[offset / 4U];
+        if (token == 0U || token > mapping_count)
+        {
+            ADD_FAILURE() << "Unmapped DMA";
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(const_cast<void*>(mappings[token - 1U]));
+    }
+    void host_complete(uint8_t channel, uint32_t flags = 3U, uint32_t remaining = 0U)
+    {
+        regs[hcchar(channel) / 4U] &= ~0x80000000U;
+        regs[hctsiz(channel) / 4U] = (regs[hctsiz(channel) / 4U] & ~0x7FFFFU) | remaining;
+        regs[hcint(channel) / 4U] |= flags;
+    }
+    void device_complete(usb::endpoint_address address, uint32_t remaining = 0U,
+                         uint32_t flags = 1U)
+    {
+        const bool input = address.dir() == usb::direction::in;
+        const uint32_t ctl = input ? diepctl(address.number()) : doepctl(address.number());
+        const uint32_t size = input ? dieptsiz(address.number()) : doeptsiz(address.number());
+        const uint32_t interrupt = input ? diepint(address.number()) : doepint(address.number());
+        regs[ctl / 4U] &= ~0x80000000U;
+        regs[size / 4U] = (regs[size / 4U] & ~0x7FFFFU) | remaining;
+        regs[interrupt / 4U] |= flags;
+    }
+    void setup(const usb::setup_packet& packet)
+    {
+        ASSERT_NE(dma(doepdma(0U)), nullptr);
+        ASSERT_EQ(usb::encode_setup(packet, {dma(doepdma(0U)), 8U}), error::ok);
+        device_complete(usb::endpoint_address{0U}, 56U, 9U);
+    }
+};
+
+class host_test : public ::testing::Test
+{
+protected:
+    hardware hw{};
+    std::array<dwc2_channel, 16U> channels{};
+    dwc2_hcd host{hw, channels};
+    pal::hcd_event event{};
+    std::array<uint8_t, 128U> buffer{};
+    pal::hcd_transfer_request request{};
+    void SetUp() override
+    {
+        ASSERT_EQ(host.init(), error::ok);
+        request.root_port = 1U;
+        request.endpoint = usb::endpoint_address{1U};
+        request.type = usb::transfer_type::bulk;
+        request.max_packet_size = 64U;
+        request.buffer = std::span<uint8_t>{buffer}.first(32U);
+    }
+};
+
+// ── host register requirements ────────────────────────────────
+TEST_F(host_test, init_port_w1c_reset_and_speed)
+{
+    EXPECT_EQ(hw.read32(k_gahbcfg) & 0x21U, 0x21U);
+    EXPECT_NE(hw.read32(k_gusbcfg) & k_gusbcfg_fhmod, 0U);
+    EXPECT_EQ(host.capabilities().max_pending_transfers, 16U);
+    hw.regs[k_hprt / 4U] = k_hprt_pcsts | k_hprt_pcdet | k_hprt_pena | k_hprt_penchng | (1U << 17U);
+    ASSERT_EQ(host.set_port_power(1U, true), error::ok);
+    EXPECT_EQ(hw.writes[hw.write_count - 1U].value & k_hprt_write_clear, 0U);
+    EXPECT_NE(hw.read32(k_hprt) & k_hprt_pena, 0U);
+    ASSERT_EQ(host.reset_port(1U), error::ok);
+    EXPECT_GE(hw.elapsed_us, 50000U);
+    EXPECT_EQ(hw.read32(k_hprt) & k_hprt_prst, 0U);
+    EXPECT_NE(hw.read32(k_hprt) & k_hprt_pcdet, 0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.type, pal::hcd_event_type::port_connected);
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.type, pal::hcd_event_type::port_reset_complete);
+    EXPECT_EQ(event.device_speed, usb::speed::full);
+    EXPECT_EQ(hw.read32(k_hprt) & (k_hprt_pcdet | k_hprt_penchng), 0U);
+    EXPECT_NE(hw.read32(k_hprt) & k_hprt_pena, 0U);
+    hw.regs[k_hprt / 4U] |= k_hprt_poca | k_hprt_pocchng;
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.type, pal::hcd_event_type::port_overcurrent);
+    hw.regs[k_hfnum / 4U] = 0xFFFFU;
+    EXPECT_EQ(host.frame_number(), 0x3FFFU);
+}
+TEST_F(host_test, control_setup_data_status_and_enable_order)
+{
+    usb::setup_packet setup{0x80U, 6U, 0x100U, 0U, 18U};
+    request.type = usb::transfer_type::control;
+    request.endpoint = usb::endpoint_address{0U};
+    request.setup = &setup;
+    request.buffer = std::span<uint8_t>{buffer}.first(18U);
+    const result<pal::hcd_transfer_handle> handle = host.submit_transfer(request);
+    ASSERT_TRUE(handle);
+    EXPECT_EQ(hw.read32(hctsiz(0U)), (3U << 29U) | (1U << 19U) | 8U);
+    ASSERT_GE(hw.write_count, 5U);
+    const size_t start = hw.write_count - 5U;
+    EXPECT_EQ(hw.writes[start].offset, hcsplt(0U));
+    EXPECT_EQ(hw.writes[start + 1U].offset, hctsiz(0U));
+    EXPECT_EQ(hw.writes[start + 2U].offset, hcdma(0U));
+    EXPECT_EQ(hw.writes[start + 3U].offset, hcintmsk(0U));
+    EXPECT_EQ(hw.writes[start + 4U].offset, hcchar(0U));
+    EXPECT_EQ(hw.dma(hcdma(0U))[1], 6U);
+    hw.host_complete(0U);
+    host.handle_irq();
+    EXPECT_EQ(hw.read32(hctsiz(0U)) >> 29U, 2U);
+    EXPECT_NE(hw.read32(hcchar(0U)) & k_hcchar_epdir_in, 0U);
+    std::fill_n(hw.dma(hcdma(0U)), 18U, 0xA5U);
+    hw.host_complete(0U, 3U, 46U);
+    host.handle_irq();
+    EXPECT_EQ(hw.read32(hctsiz(0U)), (2U << 29U) | (1U << 19U));
+    EXPECT_FALSE(host.poll_event(event));
+    hw.host_complete(0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.handle, handle.value());
+    EXPECT_EQ(event.actual_length, 18U);
+    EXPECT_EQ(buffer[17], 0xA5U);
+    EXPECT_FALSE(host.poll_event(event));
+}
+TEST_F(host_test, bulk_interrupt_iso_split_stall_and_halt)
+{
+    for (const usb::transfer_type type :
+         {usb::transfer_type::bulk, usb::transfer_type::interrupt, usb::transfer_type::isochronous})
+    {
+        request.type = type;
+        const result<pal::hcd_transfer_handle> handle = host.submit_transfer(request);
+        ASSERT_TRUE(handle);
+        EXPECT_EQ((hw.read32(hcchar(0U)) >> 18U) & 3U, static_cast<uint32_t>(type));
+        hw.host_complete(0U);
+        host.handle_irq();
+        ASSERT_TRUE(host.poll_event(event));
+        EXPECT_EQ(event.actual_length, 32U);
+    }
+    request.type = usb::transfer_type::bulk;
+    request.split = {4U, 2U};
+    ASSERT_TRUE(host.submit_transfer(request));
+    EXPECT_EQ(hw.read32(hcsplt(0U)), k_hcsplt_spltena | (3U << 14U) | (4U << 7U) | 2U);
+    hw.host_complete(0U, k_hcint_ack | k_hcint_chh);
+    host.handle_irq();
+    EXPECT_NE(hw.read32(hcsplt(0U)) & k_hcsplt_compsplt, 0U);
+    EXPECT_FALSE(host.poll_event(event));
+    hw.host_complete(0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::completed);
+    request.split = {};
+    ASSERT_TRUE(host.submit_transfer(request));
+    hw.host_complete(0U, k_hcint_stall | k_hcint_chh);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::stalled);
+    const result<pal::hcd_transfer_handle> handle = host.submit_transfer(request);
+    ASSERT_TRUE(handle);
+    ASSERT_EQ(host.cancel_transfer(handle.value()), error::ok);
+    EXPECT_EQ(hw.writes[hw.write_count - 1U].value & 0xC0000000U, 0xC0000000U);
+    EXPECT_FALSE(host.poll_event(event));
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::cancelled);
+    EXPECT_FALSE(host.poll_event(event));
+    EXPECT_EQ(host.cancel_transfer(handle.value()), error::not_found);
+}
+TEST_F(host_test, short_dma_packets_errors_disconnect_and_reservations)
+{
+    request.endpoint = usb::endpoint_address{0x81U};
+    request.buffer = buffer;
+    ASSERT_TRUE(host.submit_transfer(request));
+    std::fill_n(hw.dma(hcdma(0U)), 64U, 0x11U);
+    hw.host_complete(0U);
+    host.handle_irq();
+    EXPECT_FALSE(host.poll_event(event));
+    std::fill_n(hw.dma(hcdma(0U)), 3U, 0x22U);
+    hw.host_complete(0U, 3U, 61U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.actual_length, 67U);
+    EXPECT_EQ(buffer[63U], 0x11U);
+    EXPECT_EQ(buffer[66U], 0x22U);
+    EXPECT_EQ(buffer[67U], 0U);
+    for (const uint32_t flag : {k_hcint_bblerr, k_hcint_xacterr})
+    {
+        ASSERT_TRUE(host.submit_transfer(request));
+        hw.host_complete(0U, flag | k_hcint_chh);
+        host.handle_irq();
+        ASSERT_TRUE(host.poll_event(event));
+        EXPECT_NE(event.status, pal::hcd_transfer_status::completed);
+    }
+    ASSERT_TRUE(host.submit_transfer(request));
+    hw.regs[k_gintsts / 4U] |= k_gintsts_disconnint;
+    host.handle_irq();
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.type, pal::hcd_event_type::port_disconnected);
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::cancelled);
+    request.buffer = {};
+    for (uint32_t count = 0U; count < 60U; ++count)
+    {
+        ASSERT_TRUE(host.submit_transfer(request));
+        hw.host_complete(0U, 3U, 64U);
+        host.handle_irq();
+    }
+    EXPECT_EQ(host.submit_transfer(request).err(), error::no_buffer);
+    for (uint32_t count = 0U; count < 60U; ++count)
+    {
+        ASSERT_TRUE(host.poll_event(event));
+    }
+    EXPECT_FALSE(host.poll_event(event));
+}
+TEST(dwc2_initialization, bounded_reset_timeout)
+{
+    hardware hw{};
+    hw.idle = false;
+    std::array<dwc2_channel, 16U> channels{};
+    dwc2_hcd host{hw, channels};
+    dwc2_dcd device{hw};
+    EXPECT_EQ(host.init(), error::io_error);
+    EXPECT_EQ(device.init(), error::io_error);
+    hw.idle = true;
+    hw.reset_stuck = true;
+    EXPECT_EQ(host.init(), error::io_error);
+    EXPECT_EQ(device.init(), error::io_error);
+    EXPECT_EQ(device.connect(), error::invalid_state);
+}
+
+// ── real Chapter 9 stack ─────────────────────────────────────
+class descriptors final : public iris::device::descriptor_provider
+{
+public:
+    const std::array<uint8_t, 18U> device{18U, 1U, 0U, 2U, 0U, 0U, 0U, 64U, 9U,
+                                          18U, 1U, 0U, 0U, 1U, 0U, 0U, 0U,  1U};
+    const std::array<pal::dcd_endpoint_config, 2U> endpoints_table{
+        pal::dcd_endpoint_config{usb::endpoint_address{1U}, usb::transfer_type::bulk, 64U},
+        pal::dcd_endpoint_config{usb::endpoint_address{0x81U}, usb::transfer_type::bulk, 64U}};
+    [[nodiscard]] result<std::span<const uint8_t>> descriptor(uint8_t type, uint8_t index, uint16_t,
+                                                              usb::speed) const noexcept override
+    {
+        if (type == 1U && index == 0U)
+        {
+            return std::span<const uint8_t>{device};
+        }
+        return error::not_found;
+    }
+    [[nodiscard]] result<uint8_t> interface_count(uint8_t config) const noexcept override
+    {
+        if (config == 1U)
+        {
+            return uint8_t{1U};
+        }
+        return error::not_found;
+    }
+    [[nodiscard]] result<std::span<const pal::dcd_endpoint_config>>
+    endpoints(uint8_t config, uint8_t iface, uint8_t alternate, usb::speed) const noexcept override
+    {
+        if (config == 1U && iface == 0U && alternate == 0U)
+        {
+            return std::span<const pal::dcd_endpoint_config>{endpoints_table};
+        }
+        return error::not_found;
+    }
+    [[nodiscard]] bool self_powered(uint8_t) const noexcept override
+    {
+        return false;
+    }
+    [[nodiscard]] bool remote_wakeup_supported(uint8_t) const noexcept override
+    {
+        return true;
+    }
+};
+class listener final : public iris::device::device_listener
+{
+public:
+    pal::dcd_event last{};
+    uint32_t count{0U};
+    void on_transfer_complete(const pal::dcd_event& event) noexcept override
+    {
+        last = event;
+        ++count;
+    }
+    [[nodiscard]] bool test_mode_supported(uint8_t selector) const noexcept override
+    {
+        return selector >= 1U && selector <= 4U;
+    }
+};
+class device_test : public ::testing::Test
+{
+protected:
+    hardware hw{};
+    dwc2_dcd controller{hw};
+    descriptors source{};
+    iris::device::device_stack<> stack{controller, source};
+    listener observer{};
+    void SetUp() override
+    {
+        stack.set_listener(&observer);
+        ASSERT_EQ(stack.start(), error::ok);
+        hw.regs[k_gintsts / 4U] |= k_gintsts_usbrst;
+        controller.handle_irq();
+        hw.regs[k_dsts / 4U] = 0U;
+        hw.regs[k_gintsts / 4U] |= k_gintsts_enumdne;
+        controller.handle_irq();
+        ASSERT_EQ(stack.poll(), error::ok);
+        ASSERT_EQ(stack.state(), iris::device::device_state::default_);
+    }
+    void setup(const usb::setup_packet& packet)
+    {
+        hw.setup(packet);
+        controller.handle_irq();
+        ASSERT_EQ(stack.poll(), error::ok);
+    }
+    void complete(uint8_t address, uint32_t remaining = 0U)
+    {
+        hw.device_complete(usb::endpoint_address{address}, remaining);
+        controller.handle_irq();
+        ASSERT_EQ(stack.poll(), error::ok);
+    }
+    void configure()
+    {
+        setup({0U, 5U, 7U, 0U, 0U});
+        complete(0x80U);
+        setup({0U, 9U, 1U, 0U, 0U});
+        complete(0x80U);
+        ASSERT_EQ(stack.configuration(), 1U);
+    }
+};
+TEST_F(device_test, enumerate_descriptor_deferred_address_configuration_and_bulk)
+{
+    EXPECT_EQ(hw.read32(k_gusbcfg) & k_gusbcfg_fdmod, k_gusbcfg_fdmod);
+    EXPECT_EQ(hw.read32(k_dctl) & k_dctl_sdis, 0U);
+    EXPECT_EQ(stack.bus_speed(), usb::speed::high);
+    setup({0x80U, 6U, 0x100U, 0U, 18U});
+    EXPECT_EQ(hw.read32(dieptsiz(0U)) & 0x7FFFFU, 18U);
+    EXPECT_TRUE(std::equal(source.device.begin(), source.device.end(), hw.dma(diepdma(0U))));
+    size_t enable = 0U;
+    for (size_t index = 0U; index < hw.write_count; ++index)
+    {
+        if (hw.writes[index].offset == diepctl(0U) &&
+            (hw.writes[index].value & k_epctl_epena) != 0U)
+        {
+            enable = index;
+        }
+    }
+    ASSERT_GE(enable, 2U);
+    EXPECT_EQ(hw.writes[enable - 2U].offset, dieptsiz(0U));
+    EXPECT_EQ(hw.writes[enable - 1U].offset, diepdma(0U));
+    complete(0x80U);
+    complete(0U, 64U);
+    setup({0U, 5U, 7U, 0U, 0U});
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 0U);
+    EXPECT_EQ(hw.read32(dieptsiz(0U)), 1U << 19U);
+    complete(0x80U);
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 7U << 4U);
+    EXPECT_EQ(stack.address(), 7U);
+    setup({0U, 9U, 1U, 0U, 0U});
+    complete(0x80U);
+    EXPECT_EQ(stack.state(), iris::device::device_state::configured);
+    EXPECT_NE(hw.read32(doepctl(1U)) & k_epctl_usbaep, 0U);
+    std::array<uint8_t, 19U> out{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{1U}, out), error::ok);
+    std::fill_n(hw.dma(doepdma(1U)), 19U, 0x5AU);
+    complete(1U, 45U);
+    EXPECT_EQ(out[18U], 0x5AU);
+    EXPECT_EQ(observer.last.actual_length, 19U);
+    std::array<uint8_t, 11U> in{};
+    in.fill(0xA5U);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, in), error::ok);
+    EXPECT_TRUE(std::equal(in.begin(), in.end(), hw.dma(diepdma(1U))));
+    complete(0x81U);
+    EXPECT_EQ(observer.last.actual_length, 11U);
+    EXPECT_EQ(observer.count, 2U);
+    ASSERT_EQ(stack.halt_endpoint(usb::endpoint_address{0x81U}), error::ok);
+    EXPECT_NE(hw.read32(diepctl(1U)) & k_epctl_stall, 0U);
+    ASSERT_EQ(stack.clear_endpoint_halt(usb::endpoint_address{0x81U}), error::ok);
+    EXPECT_EQ(hw.read32(diepctl(1U)) & k_epctl_stall, 0U);
+    EXPECT_NE(hw.read32(diepctl(1U)) & k_epctl_sd0pid, 0U);
+    setup({0U, 3U, 2U, 0x100U, 0U});
+    EXPECT_EQ(hw.read32(k_dctl) & k_dctl_tctl_mask, 0U);
+    complete(0x80U);
+    EXPECT_EQ(hw.read32(k_dctl) & k_dctl_tctl_mask, 1U << 4U);
+    EXPECT_EQ(controller.enter_test_mode(0U), error::invalid_argument);
+    EXPECT_EQ(controller.enter_test_mode(5U), error::invalid_argument);
+}
+TEST_F(device_test, setup_aborts_status_and_does_not_commit_stale_address)
+{
+    setup({0U, 5U, 11U, 0U, 0U});
+    hw.device_complete(
+        usb::endpoint_address{0x80U}); // Stale completion simultaneous with new SETUP.
+    setup({0x80U, 6U, 0x100U, 0U, 18U});
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 0U);
+    complete(0x80U);
+    complete(0U, 64U);
+    EXPECT_EQ(stack.address(), 0U);
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 0U);
+}
+TEST_F(device_test, reset_cancels_bulk_clears_address_and_stalls)
+{
+    configure();
+    std::array<uint8_t, 64U> bytes{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, bytes), error::ok);
+    ASSERT_EQ(controller.stall_endpoint(usb::endpoint_address{1U}), error::ok);
+    hw.regs[k_gintsts / 4U] |= k_gintsts_usbrst;
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(observer.count, 1U);
+    EXPECT_EQ(observer.last.status, pal::transfer_status::cancelled);
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 0U);
+    EXPECT_EQ(hw.read32(doepctl(1U)) & k_epctl_stall, 0U);
+    hw.regs[k_gintsts / 4U] |= k_gintsts_enumdne;
+    hw.regs[k_dsts / 4U] = 3U << 1U;
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(stack.bus_speed(), usb::speed::full);
+    EXPECT_EQ(stack.state(), iris::device::device_state::default_);
+    EXPECT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, bytes), error::not_found);
+}
+TEST(dwc2_device, cancellation_setup_ownership_and_event_reservation)
+{
+    hardware hw{};
+    dwc2_dcd controller{hw};
+    pal::dcd_event event{};
+    ASSERT_EQ(controller.init(), error::ok);
+    EXPECT_NE(hw.read32(k_dctl) & k_dctl_sdis, 0U);
+    ASSERT_EQ(
+        controller.open_endpoint({usb::endpoint_address{0x81U}, usb::transfer_type::bulk, 64U}),
+        error::ok);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x80U}, {}), error::ok);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0U}, {}), error::ok);
+    hw.setup({0x80U, 6U, 0x100U, 0U, 18U});
+    controller.handle_irq();
+    for (uint8_t index = 0U; index < 2U; ++index)
+    {
+        ASSERT_TRUE(controller.poll_event(event));
+        EXPECT_EQ(event.type, pal::dcd_event_type::transfer_complete);
+        EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+    }
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.type, pal::dcd_event_type::setup_received);
+    EXPECT_EQ(event.setup.b_request, 6U);
+    EXPECT_FALSE(controller.poll_event(event));
+    for (uint32_t count = 0U; count < 60U; ++count)
+    {
+        ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, {}), error::ok);
+        hw.device_complete(usb::endpoint_address{0x81U});
+        controller.handle_irq();
+    }
+    EXPECT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, {}), error::busy);
+    for (uint32_t count = 0U; count < 60U; ++count)
+    {
+        ASSERT_TRUE(controller.poll_event(event));
+    }
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, {}), error::ok);
+    ASSERT_EQ(controller.close_endpoint(usb::endpoint_address{0x81U}), error::ok);
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x80U}, {}), error::ok);
+    ASSERT_EQ(controller.disconnect(), error::ok);
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+    EXPECT_FALSE(controller.poll_event(event));
+}
+TEST_F(device_test, suspend_resume_and_remote_signal)
+{
+    hw.regs[k_gintsts / 4U] |= k_gintsts_usbsusp;
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    const uint32_t before = hw.elapsed_us;
+    EXPECT_EQ(controller.remote_wakeup(), error::ok);
+    EXPECT_EQ(hw.elapsed_us - before, 5000U);
+    EXPECT_EQ(hw.read32(k_dctl) & k_dctl_rwusig, 0U);
+    hw.regs[k_gintsts / 4U] |= k_gintsts_wkupint;
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(controller.remote_wakeup(), error::invalid_state);
+}
+
+// ── ownership and boundary regressions ────────────────────────
+TEST_F(host_test, control_without_data_uses_status_in_zlp)
+{
+    usb::setup_packet setup{0U, 5U, 9U, 0U, 0U};
+    request.type = usb::transfer_type::control;
+    request.endpoint = usb::endpoint_address{0U};
+    request.setup = &setup;
+    request.buffer = {};
+    ASSERT_TRUE(host.submit_transfer(request));
+    hw.host_complete(0U);
+    host.handle_irq();
+    EXPECT_EQ(hw.read32(hctsiz(0U)), (2U << 29U) | (1U << 19U));
+    EXPECT_NE(hw.read32(hcchar(0U)) & k_hcchar_epdir_in, 0U);
+    hw.host_complete(0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.actual_length, 0U);
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::completed);
+}
+TEST_F(host_test, completion_waits_for_halt_and_rejects_busy_pipe)
+{
+    ASSERT_TRUE(host.submit_transfer(request));
+    EXPECT_EQ(host.submit_transfer(request).err(), error::busy);
+    // XFRC and CHH can arrive in separate IRQ snapshots. Preserve the first cause.
+    hw.regs[hcint(0U) / 4U] = k_hcint_xfrc;
+    host.handle_irq();
+    EXPECT_FALSE(host.poll_event(event));
+    EXPECT_EQ(host.submit_transfer(request).err(), error::busy);
+    hw.host_complete(0U, k_hcint_chh);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::completed);
+    EXPECT_EQ(event.actual_length, 32U);
+    EXPECT_FALSE(host.poll_event(event));
+    for (uint8_t index = 0U; index < 16U; ++index)
+    {
+        request.device_address = index;
+        ASSERT_TRUE(host.submit_transfer(request));
+    }
+    request.device_address = 17U;
+    EXPECT_EQ(host.submit_transfer(request).err(), error::no_buffer);
+    for (uint8_t index = 0U; index < 16U; ++index)
+    {
+        hw.host_complete(index);
+    }
+    host.handle_irq();
+    for (uint8_t index = 0U; index < 16U; ++index)
+    {
+        ASSERT_TRUE(host.poll_event(event));
+    }
+    EXPECT_FALSE(host.poll_event(event));
+}
+TEST_F(host_test, high_bandwidth_isochronous_pid_and_packet_count)
+{
+    std::array<uint8_t, 192U> data{};
+    request.type = usb::transfer_type::isochronous;
+    request.device_speed = usb::speed::high;
+    request.transactions_per_microframe = 3U;
+    request.buffer = data;
+    ASSERT_TRUE(host.submit_transfer(request));
+    EXPECT_EQ(hw.read32(hctsiz(0U)), (3U << 29U) | (3U << 19U) | 192U);
+    hw.host_complete(0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.actual_length, 192U);
+    request.endpoint = usb::endpoint_address{0x81U};
+    ASSERT_TRUE(host.submit_transfer(request));
+    EXPECT_EQ(hw.read32(hctsiz(0U)) >> 29U, 1U); // DATA2 for three IN transactions.
+    std::fill_n(hw.dma(hcdma(0U)), 192U, 0x33U);
+    hw.host_complete(0U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.actual_length, 192U);
+    EXPECT_EQ(data.back(), 0x33U);
+}
+TEST(dwc2_device, packet_groups_short_out_and_fifo_resource_limits)
+{
+    hardware hw{};
+    dwc2_dcd controller{hw};
+    pal::dcd_event event{};
+    ASSERT_EQ(controller.init(), error::ok);
+    ASSERT_EQ(controller.open_endpoint({usb::endpoint_address{1U}, usb::transfer_type::bulk, 64U}),
+              error::ok);
+    std::array<uint8_t, 80U> bytes{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{1U}, bytes), error::ok);
+    std::fill_n(hw.dma(doepdma(1U)), 64U, 0x44U);
+    hw.device_complete(usb::endpoint_address{1U});
+    controller.handle_irq();
+    EXPECT_FALSE(controller.poll_event(event));
+    std::fill_n(hw.dma(doepdma(1U)), 7U, 0x55U);
+    hw.device_complete(usb::endpoint_address{1U}, 57U);
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.actual_length, 71U);
+    EXPECT_EQ(bytes[63U], 0x44U);
+    EXPECT_EQ(bytes[70U], 0x55U);
+    EXPECT_EQ(bytes[71U], 0U);
+    ASSERT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x81U}, usb::transfer_type::isochronous, 64U, 3U}),
+              error::ok);
+    std::array<uint8_t, 192U> periodic{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, periodic), error::ok);
+    EXPECT_EQ(hw.read32(dieptsiz(1U)), (3U << 29U) | (3U << 19U) | 192U);
+    hw.device_complete(usb::endpoint_address{0x81U});
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.actual_length, 192U);
+    ASSERT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x82U}, usb::transfer_type::isochronous, 1024U}),
+              error::ok);
+    EXPECT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x83U}, usb::transfer_type::isochronous, 1024U}),
+              error::table_full);
+    ASSERT_EQ(controller.close_endpoint(usb::endpoint_address{0x82U}), error::ok);
+    EXPECT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x83U}, usb::transfer_type::isochronous, 1024U}),
+              error::ok);
+    EXPECT_EQ(
+        controller.open_endpoint({usb::endpoint_address{0x88U}, usb::transfer_type::bulk, 64U}),
+        error::invalid_argument);
+}
+TEST(dwc2_device, event_pressure_preserves_reserved_completion)
+{
+    hardware hw{};
+    dwc2_dcd controller{hw};
+    pal::dcd_event event{};
+    ASSERT_EQ(controller.init(), error::ok);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x80U}, {}), error::ok);
+    for (uint32_t index = 0U; index < 70U; ++index)
+    {
+        hw.regs[k_gintsts / 4U] |= k_gintsts_usbsusp;
+        controller.handle_irq();
+    }
+    hw.device_complete(usb::endpoint_address{0x80U});
+    controller.handle_irq();
+    uint32_t completed = 0U;
+    for (uint32_t index = 0U; index < 64U; ++index)
+    {
+        ASSERT_TRUE(controller.poll_event(event));
+        if (event.type == pal::dcd_event_type::transfer_complete)
+        {
+            ++completed;
+        }
+    }
+    EXPECT_EQ(completed, 1U);
+    EXPECT_FALSE(controller.poll_event(event));
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.type, pal::dcd_event_type::suspend);
+}
+TEST_F(host_test, error_reports_partial_dma_length)
+{
+    request.endpoint = usb::endpoint_address{0x81U};
+    ASSERT_TRUE(host.submit_transfer(request));
+    std::fill_n(hw.dma(hcdma(0U)), 7U, 0x9AU);
+    hw.host_complete(0U, k_hcint_xacterr | k_hcint_chh, 57U);
+    host.handle_irq();
+    ASSERT_TRUE(host.poll_event(event));
+    EXPECT_EQ(event.status, pal::hcd_transfer_status::failed);
+    EXPECT_EQ(event.actual_length, 7U);
+    EXPECT_EQ(buffer[6U], 0x9AU);
+    EXPECT_EQ(buffer[7U], 0U);
+}
+} // namespace
