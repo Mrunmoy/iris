@@ -44,3 +44,8 @@ iris_add_conformance_test(test_conformance_av_composite_usbip
     DEPS iris::uac iris::uvc iris::composite iris::usbip iris::xhci iris::device iris::pal
          iris::usb iris::core
 )
+
+iris_add_conformance_test(test_conformance_drivers_host_classes
+    SOURCES test_conformance_drivers_host_classes.cpp
+    DEPS iris::msc iris::chipidea iris::dwc2 iris::host iris::device iris::pal iris::usb iris::core
+)
