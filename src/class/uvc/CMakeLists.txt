@@ -7,7 +7,9 @@ iris_add_module(iris_uvc
         descriptors.cpp
         uvc_stream.cpp
         payload.cpp
-    PUBLIC_DEPS iris::core iris::usb iris::device
+        uvc_device.cpp
+        uvc_host.cpp
+    PUBLIC_DEPS iris::core iris::usb iris::pal iris::device iris::host
 )
 
 iris_add_tests(uvc)
