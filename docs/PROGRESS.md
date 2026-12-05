@@ -15,12 +15,14 @@ Tracking milestone completion against [`docs/IMPLEMENTATION_PLAN.md`](IMPLEMENTA
 | **M6** | HID 1.11 + HUT 1.7 (Device + Host) & DFU 1.1 | **Complete** | Boot keyboard/mouse, Report Parser, HUT 1.7 usage constants, DFU 11-state FSM, plus `hid_host` verified end-to-end over `sim_bus` for keyboards + LEDs, mice, and generic HID |
 | **M7** | Isochronous, UAC 1.0/2.0, USB-MIDI 1.0 & UVC 1.1/1.5 (Device + Host Streaming) | **Complete** | USB packet layer, HS Isoc PID sequencing, UAC1/UAC2 & UVC 1.1/1.5 controls/descriptors, plus full `uac_device` ↔ `uac_host` duplex PCM audio streaming and `uvc_device` ↔ `uvc_host` camera video streaming over `sim_bus` |
 | **M8** | Composite / IAD, USB/IP & UsbLab | **Complete** | Atomic IAD `configuration_builder`, 16-string `descriptor_provider`, USB/IP session + pending-URB unlink server, UsbLab POSIX loopback TCP integration test wired to real `device_stack` |
-| **M9** | Conformance, Fuzzing, Benchmarks, ARM Verification & Hardening | **Complete** | **1,130/1,130** tests passing (68 spec conformance tests, 8 fuzz harnesses with 18,673 mutated smoke inputs + Clang 17 libFuzzer coverage instrumentation, 7 Release benchmarks), USB 3.2/xHCI seams, **99.6 KiB** ARM Cortex-M4F Flash / **0 B** static RAM / **0** heap symbols |
+| **M9** | Conformance, Fuzzing, Benchmarks, ARM & Real-World QEMU Verification | **Complete** | **1,131/1,131** tests passing (68 spec conformance tests, 8 fuzz harnesses + Clang 17 libFuzzer, 7 Release benchmarks), **5/5** bare-metal ARM QEMU silicon tests (`raspi2b` DWC2 + `xilinx-zynq-a9` ChipIdea EHCI), **8/8** real Linux 6.6.68 kernel `vhci-hcd` USB/IP interop tests (`msc`/`mkfs.vfat`, `acm`, `ecm`, `ncm`, `rndis`, `hid`, `composite`, `dfu`/`dfu-util`), **99.6 KiB** ARM Cortex-M4F Flash / **0 B** static RAM / **0** heap symbols |
 
 ## Final Quality Gate Snapshot
 
-- **Unit + Integration + Conformance + Fuzz + Bench (`host-debug`):** `1,130 / 1,130` passed (0 failed, 0 skipped)
-- **Sanitizers (`host-sanitizers`, ASan + UBSan):** `1,130 / 1,130` passed (0 failed, 0 skipped)
+- **Unit + Integration + Conformance + Fuzz + Bench (`host-debug`):** `1,131 / 1,131` passed (0 failed, 0 skipped)
+- **Sanitizers (`host-sanitizers`, ASan + UBSan):** `1,131 / 1,131` passed (0 failed, 0 skipped)
+- **Bare-Metal QEMU ARM Silicon (`tools/run_qemu_arm_hw_tests.sh`):** `5 / 5` passed (`raspi2b` DWC2 with `usb-hub` + `usb-storage`/`usb-kbd`/`usb-mouse`/`usb-net`; `xilinx-zynq-a9` ChipIdea EHCI with `usb-storage`)
+- **Real Linux 6.6.68 Kernel USB/IP (`tools/run_linux_usbip_qemu.sh`):** `8 / 8` passed (`msc` VFAT mount/drop-caches/readback, `acm` `/dev/ttyACM0`, `ecm`, `ncm`, `rndis`, `hid`, `composite` IAD ACM+HID, `dfu` `dfu-util 0.11` download+upload MD5 match; also verified under ASan + UBSan)
 - **Clang 17 libFuzzer (`-DIRIS_ENABLE_LIBFUZZER=ON`):** All 8 instrumented parser harnesses build with `-Werror` and pass 65,000+ coverage-guided runs
 - **Zero Allocation / Exceptions / RTTI:** Verified across all 15 static libraries on x86_64, ARM Cortex-M4F (**99.6 KiB** Flash, **0 B** RAM), and ARM Cortex-A9 (**155.9 KiB** Flash, **0 B** RAM)
 - **Static Checks:** `clang-format --dry-run --Werror` clean, 0 relative `#include ".."`, 0 silenced `(void)` casts
