@@ -724,5 +724,25 @@ TEST(ChipIdeaDevice, ResetRetryAndSuspendResume)
     EXPECT_EQ(event.type, pal::dcd_event_type::resume);
     EXPECT_FALSE(driver.poll_event(event));
 }
+
+TEST(ChipIdeaHost, PreAttachedDeviceDetectedWithoutUsbstsPci)
+{
+    hardware hw;
+    // Simulate a device already connected before init() clears USBSTS.PCI.
+    hw.reg(regs::PORTSC1) = regs::PORTSC_CCS | regs::PORTSC_CSC | regs::PORTSC_PP;
+    hw.reg(regs::USBSTS) = regs::USBSTS_HCH;
+
+    chipidea_hcd driver(hw);
+    ASSERT_EQ(driver.init(), error::ok);
+    ASSERT_EQ(driver.set_port_power(1U, true), error::ok);
+    EXPECT_EQ(hw.reg(regs::USBSTS) & regs::USBSTS_PCI, 0U);
+
+    driver.handle_irq();
+    pal::hcd_event event{};
+    ASSERT_TRUE(driver.poll_event(event));
+    EXPECT_EQ(event.type, pal::hcd_event_type::port_connected);
+    EXPECT_EQ(event.port, 1U);
+    EXPECT_EQ(hw.reg(regs::PORTSC1) & regs::PORTSC_CSC, 0U);
+}
 } // namespace
 } // namespace iris::drivers::chipidea::test

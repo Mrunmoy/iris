@@ -389,9 +389,9 @@ void chipidea_hcd::handle_irq() noexcept
     service_port_reset();
     const uint32_t status = m_bus.read32(regs::USBSTS);
     m_bus.write32(regs::USBSTS, status);
-    if ((status & regs::USBSTS_PCI) != 0U)
+    const uint32_t port = m_bus.read32(regs::PORTSC1);
+    if ((status & regs::USBSTS_PCI) != 0U || (port & (regs::PORTSC_CSC | regs::PORTSC_OCC)) != 0U)
     {
-        const uint32_t port = m_bus.read32(regs::PORTSC1);
         pal::hcd_event event{};
         event.port = 1U;
         event.device_speed = port_speed(port);
