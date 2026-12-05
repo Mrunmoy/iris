@@ -14,21 +14,21 @@ Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack design
 - **Zero dynamic allocation:** No heap usage anywhere in `iris` protocol libraries, verified automatically in CI for x86_64, ARM Cortex-M4F, and ARM Cortex-A9 via ELF symbol-table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror` across GCC, Clang, and `arm-none-eabi-g++`.
 - **Zero hidden globals & SOLID architecture:** Caller-owned static containers and state machines (`0 B` library `.data + .bss`), dependency-injected PAL interfaces (`device_controller`, `host_controller`, `monotonic_clock`, `critical_section`, `logger`), and explicit `[[nodiscard]]` error propagation (zero silenced `(void)` casts).
-- **Specification-Driven TDD, Conformance & Fuzzing:** **1,130** automated unit, end-to-end `sim_bus` Host ↔ Device integration, register-level hardware driver DMA emulation, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan, plus 8 Clang libFuzzer targets with parser-library coverage instrumentation.
+- **Specification-Driven TDD, Conformance, Fuzzing & Hardware-Free Silicon/Kernel Validation:** **1,131** automated unit, end-to-end `sim_bus` Host ↔ Device integration, register-level hardware driver DMA emulation, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan; 8 Clang libFuzzer targets with parser-library coverage instrumentation; **5** bare-metal ARMv7-A QEMU silicon tests (`raspi2b` Synopsys DWC2 + `xilinx-zynq-a9` ChipIdea EHCI against QEMU USB peripherals); and **8** unprivileged Linux 6.6.68 kernel `vhci-hcd` USB/IP interop tests inside QEMU/KVM.
 
 ## Device & Host Capability Matrix
 
 | Peripheral / Role | Iris as USB Device | Iris as USB Host | Notes |
 | :--- | :---: | :---: | :--- |
-| **USB Hubs** | — | **Yes** (`hub_host`) | Hub descriptor, port power/reset, status-change Interrupt IN, downstream device enumeration |
-| **Keyboards, Mice & Generic HID** | **Yes** (`hid_device`, Boot + Report) | **Yes** (`hid_host`) | Boot Keyboard + LEDs, Boot Mouse, full HID Report Parser, HUT 1.7 constants |
-| **USB Flash Drives / Mass Storage** | **Yes** (`bot_device`, `uasp_device`) | **Yes** (`msc_host`) | 13-case BOT, all 6 UASP IUs + 4-pipe 8-tag engine, SCSI SBC/VPD/LBA64/UNMAP |
-| **USB Ethernet Adapters** | **Yes** (`ecm`, `ncm`, `eem`, `rndis`) | **Yes** (`ecm_host`, `ncm_host`, `rndis_host`) | IEEE 802.3 framing, NTB16/NTB32, RNDIS OID/PACKET_MSG, `bridge::network_interface` |
-| **USB Serial / Virtual COM** | **Yes** (`acm_device`) | **Yes** (`acm_host`) | Line coding, DTR/RTS, break, `SERIAL_STATE` notifications |
+| **USB Hubs** | — | **Yes** (`hub_host`) | Hub descriptor, port power/reset, status-change Interrupt IN, downstream device enumeration (verified on QEMU `raspi2b` DWC2) |
+| **Keyboards, Mice & Generic HID** | **Yes** (`hid_device`, Boot + Report) | **Yes** (`hid_host`) | Boot Keyboard + LEDs, Boot Mouse, full HID Report Parser, HUT 1.7 constants (verified vs Linux `usbhid` and QEMU `usb-kbd`/`usb-mouse`) |
+| **USB Flash Drives / Mass Storage** | **Yes** (`bot_device`, `uasp_device`) | **Yes** (`msc_host`) | 13-case BOT, all 6 UASP IUs + 4-pipe 8-tag engine, SCSI SBC/VPD/LBA64/UNMAP (verified vs Linux `usb-storage`/`mkfs.vfat` and QEMU `usb-storage`) |
+| **USB Ethernet Adapters** | **Yes** (`ecm`, `ncm`, `eem`, `rndis`) | **Yes** (`ecm_host`, `ncm_host`, `rndis_host`) | IEEE 802.3 framing, NTB16/NTB32, RNDIS OID/PACKET_MSG, `bridge::network_interface` (verified vs Linux `cdc_ether`/`cdc_ncm`/`rndis_host` and QEMU `usb-net`) |
+| **USB Serial / Virtual COM** | **Yes** (`acm_device`) | **Yes** (`acm_host`) | Line coding, DTR/RTS, break, `SERIAL_STATE` notifications (verified vs Linux `cdc_acm` `/dev/ttyACM0`) |
 | **USB Audio (Mic & Speaker)** | **Yes** (`uac_device`, UAC 1.0/2.0, MIDI 1.0) | **Yes** (`uac_host`) | Full-duplex Speaker OUT + Mic IN isochronous PCM streaming, Mute/Volume/Clock controls |
 | **USB Cameras (UVC)** | **Yes** (`uvc_device`, UVC 1.1/1.5) | **Yes** (`uvc_host`) | Probe/Commit negotiation, frame packetizer (FID/EOF/PTS/SCR) ↔ isochronous frame reassembler |
-| **Firmware Upgrade (DFU 1.1)** | **Yes** (`dfu_device`) | — | All 11 states & 7 requests, power-loss-safe validity tracking |
-| **USB Hardware Controllers** | **ChipIdea CI13xxx**, **Synopsys DWC2** | **ChipIdea EHCI**, **Synopsys DWC2** | Full `pal::device_controller` & `pal::host_controller` drivers with register-level DMA emulation |
+| **Firmware Upgrade (DFU 1.1)** | **Yes** (`dfu_device`) | — | All 11 states & 7 requests, power-loss-safe validity tracking (verified with `dfu-util 0.11` download/upload) |
+| **USB Hardware Controllers** | **ChipIdea CI13xxx**, **Synopsys DWC2** | **ChipIdea EHCI**, **Synopsys DWC2** | Full `pal::device_controller` & `pal::host_controller` drivers verified against real QEMU DWC2 (`0x3F980000`) & ChipIdea EHCI (`0xE0002000`) silicon models |
 | **USB Wi-Fi Dongles** | Out of scope | Out of scope | No standard USB-IF Wi-Fi class; requires vendor protocols, 802.11 MAC/supplicant, and firmware blobs |
 
 ## Performance & Footprint Snapshot
@@ -37,8 +37,8 @@ Full per-archive ARM tables, caller-owned bounds, and benchmark methodology live
 
 | Metric | Measured Result | Notes |
 | :--- | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, all 15 libraries) | **102,013 B (99.6 KiB)** | Full Device + Host + ChipIdea/DWC2 + UASP + all classes |
-| **ARM Cortex-A9 Flash** (`-Os`, all 15 libraries) | **159,655 B (155.9 KiB)** | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, all 15 libraries) | **102,021 B (99.6 KiB)** | Full Device + Host + ChipIdea/DWC2 + UASP + all classes |
+| **ARM Cortex-A9 Flash** (`-Os`, all 15 libraries) | **159,663 B (155.9 KiB)** | Measured via `arm-none-eabi-size` |
 | **Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Verified on x86_64, Cortex-M4F, Cortex-A9 |
 | **Dynamic Alloc / Exceptions / RTTI** | **0 symbols** | Verified across all 15 static archives |
 | **SETUP Packet Decode** (`-O3`, x86_64) | **2.88 ns/op** | ~347 M ops/s |
@@ -74,7 +74,7 @@ Enter the reproducible Nix dev shell (provides `gcc`, `clang`, `cmake`, `ninja`,
 nix develop
 ```
 
-Build and run all **1,130** tests (Debug and ASan + UBSan):
+Build and run all **1,131** tests (Debug and ASan + UBSan):
 
 ```bash
 cmake --preset host-debug && cmake --build --preset host-debug && ctest --preset host-debug --output-on-failure
@@ -106,6 +106,22 @@ Build and run coverage-guided Clang libFuzzer campaigns (all 8 untrusted wire pa
 cmake -S . -B build/clang-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug -DIRIS_ENABLE_LIBFUZZER=ON
 cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_bot_cbw fuzz_ncm_ntb fuzz_rndis fuzz_hid_report fuzz_uac_uvc fuzz_usbip
 ./build/clang-fuzz/fuzz/fuzz_bot_cbw -runs=50000 -max_len=512
+```
+
+## Hardware-Free End-to-End Silicon & Linux Kernel Validation (Zero `sudo`)
+
+Iris can be verified end-to-end against **independent third-party USB implementations** with zero host kernel changes and zero root privileges:
+
+1. **Bare-Metal ARMv7-A Silicon Validation (`qemu-system-arm`):** Compiles Iris's real `dwc2_hcd` and `chipidea_hcd` drivers into freestanding ARM binaries and drives QEMU's Synopsys DWC2 (`raspi2b` @ `0x3F980000`) and ChipIdea EHCI (`xilinx-zynq-a9` @ `0xE0002000`) silicon models against QEMU's `usb-hub`, `usb-storage`, `usb-kbd`, `usb-mouse`, and `usb-net` (RNDIS) peripherals:
+
+```bash
+./tools/run_qemu_arm_hw_tests.sh
+```
+
+2. **Real Linux 6.6.68 Kernel Host ↔ Iris USB Devices (`qemu-system-x86_64` + `vhci-hcd`):** Boots a disposable unprivileged Linux 6.6.68 guest inside QEMU/KVM and attaches `iris_usblab_server` over TCP USB/IP across all 8 device profiles (`msc` with real `mkfs.vfat`/mount/cache-drop/readback, `acm` `/dev/ttyACM0` echo, `ecm` `cdc_ether`, `ncm` `cdc_ncm`, `rndis` `rndis_host`, `hid` `usbhid` Boot Keyboard, `composite` IAD ACM+HID simultaneous bind, and `dfu` with `dfu-util 0.11` download + upload MD5 verification):
+
+```bash
+./tools/run_linux_usbip_qemu.sh
 ```
 
 ## Authoritative Specification Corpus
