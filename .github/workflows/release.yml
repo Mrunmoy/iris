@@ -45,7 +45,7 @@ jobs:
       - name: Determine release version
         id: version
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
           if [[ -n "${INPUT_VERSION}" ]]; then
@@ -202,7 +202,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
-          PRERELEASE: ${{ inputs.prerelease == true && 'true' || 'false' }}
+          PRERELEASE: ${{ github.event.inputs.prerelease == 'true' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
