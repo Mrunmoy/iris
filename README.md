@@ -285,21 +285,24 @@ cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_
 ./build/clang-fuzz/fuzz/fuzz_bot_cbw -runs=50000 -max_len=512
 ```
 
-## Hardware-Free End-to-End Silicon & Linux Kernel Validation (Zero `sudo`)
+## How Iris Is Tested
 
-Iris can be verified end-to-end against **independent third-party USB implementations** with zero host kernel changes and zero root privileges:
+Iris is verified across **six independent layers** — from unit tests and Clang libFuzzer to bare-metal ARM silicon emulation and a real Linux 6.6.68 kernel — without requiring physical USB cables, `sudo`, or host kernel changes:
 
-1. **Bare-Metal ARMv7-A Silicon Validation (`qemu-system-arm`):** Compiles Iris's real `dwc2_hcd` and `chipidea_hcd` drivers into freestanding ARM binaries and drives QEMU's Synopsys DWC2 (`raspi2b` @ `0x3F980000`) and ChipIdea EHCI (`xilinx-zynq-a9` @ `0xE0002000`) silicon models against QEMU's `usb-hub`, `usb-storage`, `usb-kbd`, `usb-mouse`, and `usb-net` (RNDIS) peripherals:
+| Verification Layer | What Runs & What It Proves | Result | Command |
+| :--- | :--- | :---: | :--- |
+| **1. Unit & `sim_bus` Integration** | All 15 libraries under GCC/Clang Debug and **ASan + UBSan**, including Host ↔ Device end-to-end tests (MSC, CDC, RNDIS, HID, UAC duplex PCM, UVC camera streaming) and register-level DMA emulation for DWC2 & ChipIdea | **1,131 / 1,131** | `./tools/build.sh debug` & `sanitizers` |
+| **2. Specification Conformance** | Requirement-mapped conformance tests (`tests/conformance/`) covering USB 2.0 Ch. 5/8/9/10/11, OTG 2.0 timers, BOT 13-case matrix, UASP 6 IUs, CDC, RNDIS, HID, DFU 11-state FSM, UAC, UVC, Composite IAD, USB/IP | **68 / 68** | `ctest --preset host-sanitizers -L conformance` |
+| **3. Coverage-Guided Fuzzing** | 8 Clang libFuzzer targets (`-fsanitize=fuzzer-no-link,address,undefined`) hammering every untrusted wire parser (SETUP, descriptors, BOT CBW, NCM NTB, RNDIS, HID Report Descriptor, UAC/UVC, USB/IP) | **8 / 8** (65k+ runs) | `./tools/build.sh fuzz` |
+| **4. Bare-Metal ARM Silicon (`qemu-system-arm`)** | Real freestanding ARMv7-A binaries linking `dwc2_hcd` and `chipidea_hcd`, driving QEMU's Synopsys DWC2 (`raspi2b` @ `0x3F980000`) & ChipIdea EHCI (`xilinx-zynq-a9` @ `0xE0002000`) MMIO + DMA against QEMU's independent `usb-hub`, `usb-storage`, `usb-kbd`, `usb-mouse`, and `usb-net` peripherals (including verifying `WRITE(10)` bytes in host `disk.img`) | **5 / 5** | `./tools/build.sh qemu-arm` |
+| **5. Real Linux 6.6.68 Kernel Interop (QEMU/KVM)** | Disposable unprivileged Linux 6.6.68 VM attaching [`iris_usblab_server`](usblab/usblab_server.cpp) over TCP USB/IP (`vhci-hcd`): `msc` (`usb-storage` + `mkfs.vfat`/mount/cache-drop/readback), `acm` (`cdc_acm` `/dev/ttyACM0`), `ecm` (`cdc_ether`), `ncm` (`cdc_ncm`), `rndis` (`rndis_host`), `hid` (`usbhid`), `composite` (simultaneous `cdc_acm` + `usbhid` via IAD), and `dfu` (`dfu-util 0.11` download + upload MD5 match); also verified under ASan + UBSan | **8 / 8** | `./tools/build.sh qemu-linux` |
+| **6. Static Embedded Gates (CI)** | ELF symbol inspection (`tools/check_no_alloc.py`), static RAM/Flash footprint (`tools/report_footprint.py`), `clang-format --Werror`, zero relative `#include ".."`, zero `(void)` casts across x86_64, ARM Cortex-M4F, and ARM Cortex-A9 on every PR | **0 alloc / 0 B RAM** | `./tools/build.sh release` & `arm` |
 
-```bash
-./tools/run_qemu_arm_hw_tests.sh
-```
+### What Requires Physical Hardware
 
-2. **Real Linux 6.6.68 Kernel Host ↔ Iris USB Devices (`qemu-system-x86_64` + `vhci-hcd`):** Boots a disposable unprivileged Linux 6.6.68 guest inside QEMU/KVM and attaches `iris_usblab_server` over TCP USB/IP across all 8 device profiles (`msc` with real `mkfs.vfat`/mount/cache-drop/readback, `acm` `/dev/ttyACM0` echo, `ecm` `cdc_ether`, `ncm` `cdc_ncm`, `rndis` `rndis_host`, `hid` `usbhid` Boot Keyboard, `composite` IAD ACM+HID simultaneous bind, and `dfu` with `dfu-util 0.11` download + upload MD5 verification):
+QEMU and Linux `vhci-hcd` prove protocol framing, Chapter 9 state machines, class drivers, MMIO/DMA controller logic, and real Linux kernel interoperability end-to-end. Electrical PHY behavior (D+/D− pull-ups, VBUS power, signal integrity), crystal clock jitter, real ARM D-cache coherency, and board-specific silicon errata are only exercised on physical silicon — for which the release bundles include a bootable bare-metal `kernel7.img` (for Raspberry Pi 2B DWC2) and `iris_usblab_server` (attachable over LAN from any Linux board running `vhci-hcd`).
 
-```bash
-./tools/run_linux_usbip_qemu.sh
-```
+Detailed test architecture and requirement mappings live in [`docs/TEST_STRATEGY.md`](docs/TEST_STRATEGY.md), [`docs/COMPLIANCE_REPORT.md`](docs/COMPLIANCE_REPORT.md), and [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md).
 
 ## Authoritative Specification Corpus
 
