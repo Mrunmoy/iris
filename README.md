@@ -66,6 +66,147 @@ flowchart TD
     drivers --> pal
 ```
 
+## Using Iris in Your Project
+
+### 1. Integrating via CMake (`FetchContent` or `add_subdirectory`)
+
+Link only the modules you need — Iris compiles with `-ffunction-sections -fdata-sections -fno-exceptions -fno-rtti` and zero heap allocation:
+
+```cmake
+include(FetchContent)
+set(IRIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(IRIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(IRIS_BUILD_USBLAB OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    iris
+    GIT_REPOSITORY https://github.com/Mrunmoy/iris.git
+    GIT_TAG v0.1.1
+)
+FetchContent_MakeAvailable(iris)
+
+add_executable(my_firmware main.cpp)
+target_link_libraries(my_firmware PRIVATE
+    iris::host      # or iris::device / iris::otg
+    iris::dwc2      # or iris::chipidea (or your custom PAL controller)
+    iris::msc       # link only the USB classes you use
+)
+```
+
+Or use a **prebuilt release tarball** from [GitHub Releases](https://github.com/Mrunmoy/iris/releases) (`arm-cortex-m4`, `arm-cortex-a9`, or `linux-x86_64`), adding `-I<bundle>/include` and linking `<bundle>/lib/libiris_*.a`.
+
+| CMake Target | Role / Contents |
+| :--- | :--- |
+| `iris::core`, `iris::usb`, `iris::pal` | Foundation (`error`, `result`, `ring_buffer`), USB 2.0 codecs/CRC, PAL interfaces (`device_controller`, `host_controller`, `monotonic_clock`) |
+| `iris::device`, `iris::host`, `iris::otg` | Chapter 9 `device_stack`, `host_stack` + `hub_host`, OTG 2.0 A/B FSM |
+| `iris::dwc2`, `iris::chipidea`, `iris::xhci` | Synopsys DWC2 HCD/DCD, ChipIdea EHCI/CI13xxx HCD/DCD, xHCI forward-compat seams |
+| `iris::msc`, `iris::cdc`, `iris::rndis`, `iris::hid`, `iris::dfu`, `iris::uac`, `iris::uvc` | Symmetric USB class drivers (device and host where applicable) |
+| `iris::composite`, `iris::bridge`, `iris::usbip` | Composite IAD builder/provider, Charon-compatible `network_interface`, USB/IP server |
+
+### 2. Example: USB Host (Synopsys DWC2 + Hub + USB Flash Drive)
+
+Provide a board MMIO adapter (`dwc2_mmio`) and 1 µs clock (`monotonic_clock`), allocate caller-owned DMA channels statically, register class drivers, and drive `hcd.handle_irq()` + `host.poll()` from a single execution context (no hidden globals, zero heap):
+
+```cpp
+#include "iris/class/msc/msc_host.hpp"
+#include "iris/drivers/dwc2/dwc2_hcd.hpp"
+#include "iris/host/host_stack.hpp"
+#include "iris/host/hub_host.hpp"
+#include "iris/pal/monotonic_clock.hpp"
+
+#include <array>
+
+struct board_clock final : iris::pal::monotonic_clock {
+    [[nodiscard]] iris::core::timestamp_us now_us() const noexcept override { return read_hw_timer_us(); }
+};
+
+struct board_dwc2_mmio final : iris::drivers::dwc2::dwc2_mmio {
+    [[nodiscard]] uint32_t read32(uint32_t off) noexcept override {
+        return *reinterpret_cast<volatile uint32_t*>(k_dwc2_base + off);
+    }
+    void write32(uint32_t off, uint32_t val) noexcept override {
+        *reinterpret_cast<volatile uint32_t*>(k_dwc2_base + off) = val;
+    }
+    [[nodiscard]] uint32_t to_dma(const void* ptr) noexcept override {
+        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+    }
+    void delay_us(uint32_t us) noexcept override { busy_wait_us(us); }
+};
+
+// Caller-owned DMA channel storage (place in coherent/non-cacheable RAM).
+alignas(64) std::array<iris::drivers::dwc2::dwc2_channel,
+                       iris::drivers::dwc2::dwc2_hcd::k_max_channels> g_channels{};
+alignas(64) std::array<uint8_t, 512U> g_sector{};
+
+void run_usb_host() noexcept {
+    board_clock clock;
+    board_dwc2_mmio mmio;
+    iris::drivers::dwc2::dwc2_hcd hcd(mmio, g_channels, iris::usb::speed::high);
+    iris::host::host_stack<4U> host(hcd, clock);
+
+    iris::host::hub_host hub(host);
+    iris::msc::msc_host msc(host);
+    if (host.register_class_driver(0x09U, 0xFFU, 0xFFU, hub) != iris::core::error::ok ||
+        host.register_class_driver(0x08U, 0x06U, 0x50U, msc) != iris::core::error::ok ||
+        host.start() != iris::core::error::ok) {
+        return;
+    }
+
+    for (;;) {
+        hcd.handle_irq();
+        if (host.poll() != iris::core::error::ok) {
+            break;
+        }
+        if (msc.state() == iris::msc::msc_host_state::ready) {
+            // Read LBA 0 (1 block = 512 B) asynchronously; completion fires via msc_host_listener.
+            if (msc.read_blocks(0U, 1U, g_sector) == iris::core::error::ok) {
+                break;
+            }
+        }
+    }
+}
+```
+
+Full working bare-metal host harnesses live in [`tests/qemu/raspi2b_dwc2/main.cpp`](tests/qemu/raspi2b_dwc2/main.cpp) (DWC2 + Hub + MSC/HID/RNDIS) and [`tests/qemu/zynq_chipidea/main.cpp`](tests/qemu/zynq_chipidea/main.cpp) (ChipIdea EHCI + MSC).
+
+### 3. Example: USB Device (DWC2 DCD + Chapter 9 Stack + Class Handler)
+
+Wire a `pal::device_controller` (such as `dwc2_dcd` or `chipidea_dcd`), a `descriptor_provider` (or `iris::composite::descriptor_provider`), and one or more `control_handler` class drivers (`bot_device`, `acm_device`, `ecm_device`, `ncm_device`, `rndis_device`, `hid_device`, `dfu_device`, `uac_device`, `uvc_device`):
+
+```cpp
+#include "iris/class/cdc/acm.hpp"
+#include "iris/device/device_stack.hpp"
+#include "iris/drivers/dwc2/dwc2_dcd.hpp"
+
+void run_usb_device(iris::drivers::dwc2::dwc2_mmio& mmio,
+                    const iris::device::descriptor_provider& descriptors) noexcept {
+    iris::drivers::dwc2::dwc2_dcd dcd(mmio, iris::usb::speed::high);
+    iris::device::device_stack<4U, 4U, 512U> stack(dcd, descriptors);
+    iris::cdc::acm_device acm;
+
+    if (stack.register_interface_handler(0U, acm) != iris::core::error::ok ||
+        stack.register_interface_handler(1U, acm) != iris::core::error::ok ||
+        stack.start() != iris::core::error::ok) {
+        return;
+    }
+
+    for (;;) {
+        dcd.handle_irq();
+        if (stack.poll() != iris::core::error::ok) {
+            break;
+        }
+    }
+}
+```
+
+Complete runnable implementations of **8 USB device profiles** (`msc`, `acm`, `ecm`, `ncm`, `rndis`, `hid`, `composite` IAD, and `dfu`) live in [`usblab/usblab_server.cpp`](usblab/usblab_server.cpp).
+
+### 4. Porting to a New MCU or Custom USB Controller
+
+- **Using DWC2 (STM32F4/F7/H7, Raspberry Pi, ESP32-S2/S3) or ChipIdea (NXP i.MX RT, Zynq-7000):** Initialize your board's USB clocks, PHY, and VBUS first, then implement `iris::drivers::dwc2::dwc2_mmio` or `iris::drivers::chipidea::mmio_bus` (MMIO read/write, DMA address translation, cache clean/invalidate).
+- **Using another silicon controller:** Implement `iris::pal::device_controller` and/or `iris::pal::host_controller` — the entire upper stack and all class drivers work unchanged.
+- **Threading contract:** All `stack.poll()`, controller `handle_irq()`, and class driver calls must run from a single serialized context (bare-metal superloop or a dedicated USB RTOS task woken from the hardware ISR).
+
 ## Quick Start
 
 Enter the reproducible Nix dev shell (provides `gcc`, `clang`, `cmake`, `ninja`, `clang-format`, `python3`, `arm-none-eabi-g++` in `.#arm`):
