@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+name: Release
+
+on:
+  pull_request_target:
+    types: [ closed ]
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.2.0). Leave empty to auto-bump patch version."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Artifacts & Publish Release
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout merged main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install build toolchains
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - name: Determine release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            TAG="${INPUT_VERSION}"
+            [[ "${TAG}" == v* ]] || TAG="v${TAG}"
+            if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "Invalid version tag: ${TAG} (expected SemVer like v0.2.0)" >&2
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists!" >&2
+              exit 1
+            fi
+          else
+            LATEST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            if [[ -z "${LATEST}" ]]; then
+              TAG="v0.1.0"
+            else
+              BASE="${LATEST#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE%%[-+]*}"
+              TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+            fi
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Build Linux x86_64 libraries and iris_usblab_server (MinSizeRel)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/x86_64 -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DIRIS_BUILD_TESTS=OFF
+          cmake --build build/x86_64 -j
+          cmake --build build/x86_64 --target iris_verify_no_alloc
+          cmake --build build/x86_64 --target iris_report_footprint | tee build/footprint-x86_64.md
+
+      - name: Cross-compile ARM Cortex-M4F and ARM Cortex-A9 libraries
+        run: |
+          set -euo pipefail
+          for preset in arm-cortex-m4 arm-cortex-a9; do
+            cmake --preset "${preset}"
+            cmake --build --preset "${preset}" -j
+            cmake --build --preset "${preset}" --target iris_verify_no_alloc
+            cmake --build --preset "${preset}" --target iris_report_footprint | tee "build/footprint-${preset}.md"
+          done
+
+      - name: Build bare-metal ARMv7-A images (raspi2b DWC2 + Zynq ChipIdea)
+        run: |
+          set -euo pipefail
+          mkdir -p build/baremetal
+          COMMON_CFLAGS=(
+            -mcpu=cortex-a7 -mfpu=vfpv3 -mfloat-abi=hard
+            -std=c++20 -Os -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror
+            -Isrc/core/include -Isrc/usb/include -Isrc/pal/include -Isrc/device/include
+            -Isrc/host/include -Isrc/bridge/include -Isrc/drivers/dwc2/include
+            -Isrc/drivers/chipidea/include -Isrc/drivers/xhci/include
+            -Isrc/class/msc/include -Isrc/class/hid/include
+            -Isrc/class/cdc/include -Isrc/class/rndis/include
+          )
+          COMMON_LIBS=(
+            build/arm-a9/src/host/libiris_host.a
+            build/arm-a9/src/class/msc/libiris_msc.a
+            build/arm-a9/src/class/hid/libiris_hid.a
+            build/arm-a9/src/class/cdc/libiris_cdc.a
+            build/arm-a9/src/class/rndis/libiris_rndis.a
+            build/arm-a9/src/usb/libiris_usb.a
+          )
+
+          # Raspberry Pi 2B / QEMU raspi2b (Synopsys DWC2 @ 0x3F980000)
+          arm-none-eabi-gcc -mcpu=cortex-a7 -mfpu=vfpv3 -mfloat-abi=hard -c \
+            tests/qemu/raspi2b_dwc2/start.S -o build/baremetal/raspi_start.o
+          arm-none-eabi-g++ "${COMMON_CFLAGS[@]}" -c \
+            tests/qemu/raspi2b_dwc2/main.cpp -o build/baremetal/raspi_main.o
+          arm-none-eabi-g++ -mcpu=cortex-a7 -mfpu=vfpv3 -mfloat-abi=hard \
+            -nostdlib -fno-exceptions -fno-rtti -T tests/qemu/raspi2b_dwc2/linker.ld -Wl,--gc-sections \
+            build/baremetal/raspi_start.o build/baremetal/raspi_main.o \
+            -Wl,--start-group build/arm-a9/src/drivers/dwc2/libiris_dwc2.a "${COMMON_LIBS[@]}" -Wl,--end-group \
+            -lc_nano -lgcc -o build/baremetal/iris_raspi2b.elf
+          arm-none-eabi-objcopy -O binary build/baremetal/iris_raspi2b.elf build/baremetal/kernel7.img
+
+          # Xilinx Zynq-7000 / QEMU xilinx-zynq-a9 (ChipIdea EHCI @ 0xE0002000)
+          arm-none-eabi-gcc -mcpu=cortex-a9 -mfpu=vfpv3 -mfloat-abi=hard -c \
+            tests/qemu/zynq_chipidea/start.S -o build/baremetal/zynq_start.o
+          arm-none-eabi-g++ "${COMMON_CFLAGS[@]}" -mcpu=cortex-a9 -c \
+            tests/qemu/zynq_chipidea/main.cpp -o build/baremetal/zynq_main.o
+          arm-none-eabi-g++ -mcpu=cortex-a9 -mfpu=vfpv3 -mfloat-abi=hard \
+            -nostdlib -fno-exceptions -fno-rtti -T tests/qemu/zynq_chipidea/linker.ld -Wl,--gc-sections \
+            build/baremetal/zynq_start.o build/baremetal/zynq_main.o \
+            -Wl,--start-group build/arm-a9/src/drivers/chipidea/libiris_chipidea.a "${COMMON_LIBS[@]}" -Wl,--end-group \
+            -lc_nano -lgcc -o build/baremetal/iris_zynq.elf
+
+      - name: Package release artifacts
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          stage_headers() {
+            local dest="$1"
+            mkdir -p "${dest}/include"
+            while IFS= read -r inc; do
+              cp -a "${inc}/." "${dest}/include/"
+            done < <(find src -type d -name include | sort)
+          }
+
+          # 1. Linux x86_64 bundle (static libs + headers + iris_usblab_server)
+          PKG_X86="iris-${TAG}-linux-x86_64"
+          mkdir -p "dist/${PKG_X86}/lib" "dist/${PKG_X86}/bin"
+          find build/x86_64/src -name 'libiris_*.a' -exec cp {} "dist/${PKG_X86}/lib/" \;
+          cp build/x86_64/usblab/iris_usblab_server "dist/${PKG_X86}/bin/"
+          stage_headers "dist/${PKG_X86}"
+          cp LICENSE README.md build/footprint-x86_64.md "dist/${PKG_X86}/"
+          tar -C dist -czf "dist/${PKG_X86}.tar.gz" "${PKG_X86}"
+          rm -rf "dist/${PKG_X86}"
+
+          # 2. ARM Cortex-M4F bundle
+          PKG_M4="iris-${TAG}-arm-cortex-m4"
+          mkdir -p "dist/${PKG_M4}/lib"
+          find build/arm-m4/src -name 'libiris_*.a' -exec cp {} "dist/${PKG_M4}/lib/" \;
+          stage_headers "dist/${PKG_M4}"
+          cp LICENSE README.md build/footprint-arm-cortex-m4.md "dist/${PKG_M4}/"
+          tar -C dist -czf "dist/${PKG_M4}.tar.gz" "${PKG_M4}"
+          rm -rf "dist/${PKG_M4}"
+
+          # 3. ARM Cortex-A9 bundle
+          PKG_A9="iris-${TAG}-arm-cortex-a9"
+          mkdir -p "dist/${PKG_A9}/lib"
+          find build/arm-a9/src -name 'libiris_*.a' -exec cp {} "dist/${PKG_A9}/lib/" \;
+          stage_headers "dist/${PKG_A9}"
+          cp LICENSE README.md build/footprint-arm-cortex-a9.md "dist/${PKG_A9}/"
+          tar -C dist -czf "dist/${PKG_A9}.tar.gz" "${PKG_A9}"
+          rm -rf "dist/${PKG_A9}"
+
+          # 4. Bare-metal ARMv7-A demo images (raspi2b DWC2 + Zynq ChipIdea)
+          PKG_BM="iris-${TAG}-arm-baremetal-images"
+          mkdir -p "dist/${PKG_BM}"
+          cp build/baremetal/kernel7.img build/baremetal/iris_raspi2b.elf build/baremetal/iris_zynq.elf \
+            LICENSE README.md "dist/${PKG_BM}/"
+          tar -C dist -czf "dist/${PKG_BM}.tar.gz" "${PKG_BM}"
+          rm -rf "dist/${PKG_BM}"
+
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: iris-release-${{ steps.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Release Artifacts"
+            echo ""
+            echo "- \`iris-${TAG}-linux-x86_64.tar.gz\` — x86_64 static libraries (\`MinSizeRel\`, verified zero-alloc), public headers, and \`iris_usblab_server\`"
+            echo "- \`iris-${TAG}-arm-cortex-m4.tar.gz\` — ARM Cortex-M4F static libraries (\`-Os\`, verified zero-alloc) and public headers"
+            echo "- \`iris-${TAG}-arm-cortex-a9.tar.gz\` — ARM Cortex-A9 static libraries (\`-Os\`, verified zero-alloc) and public headers"
+            echo "- \`iris-${TAG}-arm-baremetal-images.tar.gz\` — Bare-metal ARMv7-A images (\`kernel7.img\` / \`iris_raspi2b.elf\` for DWC2, \`iris_zynq.elf\` for ChipIdea EHCI)"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            echo ""
+            echo "## Static Footprint (ARM Cortex-M4F)"
+            echo ""
+            sed -n '/^| Archive/,$p' build/footprint-arm-cortex-m4.md
+            echo ""
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="main" \
+              --jq '.body' || true
+          } > "${NOTES_FILE}"
+
+          EXTRA_ARGS=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${TAG}" dist/* \
+            --target main \
+            --title "Iris ${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            "${EXTRA_ARGS[@]}"
