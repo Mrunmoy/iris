@@ -4,8 +4,7 @@
 name: Release
 
 on:
-  pull_request_target:
-    types: [ closed ]
+  push:
     branches: [ main ]
   workflow_dispatch:
     inputs:
@@ -21,15 +20,45 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: release-main
   cancel-in-progress: false
 
 jobs:
+  check-trigger:
+    name: Verify Release Trigger
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Check whether push came from a merged PR or manual dispatch
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "Triggered manually via workflow_dispatch."
+            exit 0
+          fi
+          MERGED_PRS="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | length')"
+          echo "Associated merged PR count for ${GITHUB_SHA}: ${MERGED_PRS}"
+          if [[ "${MERGED_PRS}" -ge 1 ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping automatic release for non-PR direct push to main."
+          fi
+
   release:
     name: Build Artifacts & Publish Release
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
 
     steps:
