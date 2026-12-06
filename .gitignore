@@ -1,6 +1,7 @@
-# Build directories
+# Build and release directories
 build/
 build-*/
+dist/
 out/
 cmake-build-*/
 .cache/

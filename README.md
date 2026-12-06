@@ -74,6 +74,42 @@ Enter the reproducible Nix dev shell (provides `gcc`, `clang`, `cmake`, `ninja`,
 nix develop
 ```
 
+### Convenience Scripts (`tools/build.sh` & `tools/release.sh`)
+
+Run builds, tests, ARM cross-compilation, QEMU validation, and releases with one command:
+
+```bash
+# Full local verification (host-debug + host-sanitizers + MinSizeRel no-alloc + ARM Cortex-M4/A9)
+./tools/build.sh
+
+# Individual targets
+./tools/build.sh debug          # Configure, build, and run all 1,131 host-debug tests
+./tools/build.sh sanitizers     # Run all 1,131 tests under ASan + UBSan
+./tools/build.sh release        # MinSizeRel (-DIRIS_BUILD_TESTS=OFF) + iris_verify_no_alloc + footprint
+./tools/build.sh arm            # Cross-compile ARM Cortex-M4F & Cortex-A9 + no-alloc + footprint
+./tools/build.sh fuzz           # Build all 8 Clang libFuzzer targets
+./tools/build.sh format         # Verify clang-format and static hygiene checks
+./tools/build.sh format-fix     # Format all C++ sources in place
+./tools/build.sh qemu-arm       # Run 5 bare-metal QEMU ARM silicon tests (DWC2 + ChipIdea)
+./tools/build.sh qemu-linux     # Run 8 unprivileged Linux 6.6.68 USB/IP tests in QEMU/KVM
+./tools/build.sh clean          # Remove build/ and dist/
+```
+
+### Releases & Packaging
+
+Every merged PR into `main` automatically runs [`.github/workflows/release.yml`](.github/workflows/release.yml), increments the SemVer patch tag (`v0.1.0` → `v0.1.1`, …), verifies zero dynamic allocation, and publishes a GitHub Release with prebuilt archives (`linux-x86_64`, `arm-cortex-m4`, `arm-cortex-a9`, `arm-baremetal-images`, and `SHA256SUMS.txt`). You can also trigger releases manually from **Actions → Release → Run workflow** or via `./tools/release.sh`:
+
+```bash
+./tools/release.sh trigger                       # Trigger GitHub Release (auto-bump patch) & watch
+./tools/release.sh trigger v0.2.0                # Publish an explicit SemVer tag on GitHub
+./tools/release.sh trigger v0.2.0-rc.1 --prerelease
+./tools/release.sh package                       # Build all 4 release tarballs + SHA256SUMS.txt locally into dist/
+./tools/release.sh next-version                  # Preview the next auto-bumped version tag
+./tools/release.sh list                          # List published GitHub Releases
+```
+
+### Direct CMake / CTest Commands
+
 Build and run all **1,131** tests (Debug and ASan + UBSan):
 
 ```bash
