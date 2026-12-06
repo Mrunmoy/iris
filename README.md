@@ -325,6 +325,7 @@ Raw specification PDFs are kept locally in `references/` (gitignored to respect 
 - [Known Limitations & Specification Provenance](docs/KNOWN_LIMITATIONS.md)
 - [Architecture](docs/ARCHITECTURE.md), [Design Decisions](docs/DESIGN_DECISIONS.md), & [Coding Standard](docs/CODING_STANDARD.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md), [Progress](docs/PROGRESS.md), & [Test Strategy](docs/TEST_STRATEGY.md)
+- [Contributing Guide](CONTRIBUTING.md)
 
 ## License
 
