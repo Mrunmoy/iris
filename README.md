@@ -68,9 +68,9 @@ flowchart TD
 
 ## Using Iris in Your Project
 
-### 1. Integrating via CMake (`FetchContent` or `add_subdirectory`)
+### 1. Integrating via CMake or Prebuilt Release Tarballs
 
-Link only the modules you need — Iris compiles with `-ffunction-sections -fdata-sections -fno-exceptions -fno-rtti` and zero heap allocation:
+Link only the modules you need — Iris compiles with `-ffunction-sections -fdata-sections -fno-exceptions -fno-rtti` and zero dynamic allocation:
 
 ```cmake
 include(FetchContent)
@@ -81,7 +81,7 @@ set(IRIS_BUILD_USBLAB OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     iris
     GIT_REPOSITORY https://github.com/Mrunmoy/iris.git
-    GIT_TAG v0.1.1
+    GIT_TAG v0.1.4
 )
 FetchContent_MakeAvailable(iris)
 
@@ -93,7 +93,7 @@ target_link_libraries(my_firmware PRIVATE
 )
 ```
 
-Or use a **prebuilt release tarball** from [GitHub Releases](https://github.com/Mrunmoy/iris/releases) (`arm-cortex-m4`, `arm-cortex-a9`, or `linux-x86_64`), adding `-I<bundle>/include` and linking `<bundle>/lib/libiris_*.a`.
+Or download a **prebuilt release archive** from [GitHub Releases](https://github.com/Mrunmoy/iris/releases) (`arm-cortex-m4`, `arm-cortex-a9`, or `linux-x86_64`), adding `-I<bundle>/include` and linking `<bundle>/lib/libiris_*.a`.
 
 | CMake Target | Role / Contents |
 | :--- | :--- |
@@ -103,109 +103,30 @@ Or use a **prebuilt release tarball** from [GitHub Releases](https://github.com/
 | `iris::msc`, `iris::cdc`, `iris::rndis`, `iris::hid`, `iris::dfu`, `iris::uac`, `iris::uvc` | Symmetric USB class drivers (device and host where applicable) |
 | `iris::composite`, `iris::bridge`, `iris::usbip` | Composite IAD builder/provider, Charon-compatible `network_interface`, USB/IP server |
 
-### 2. Example: USB Host (Synopsys DWC2 + Hub + USB Flash Drive)
+### 2. Bare-Metal, FreeRTOS, ThreadX & Zephyr Integration
 
-Provide a board MMIO adapter (`dwc2_mmio`) and 1 µs clock (`monotonic_clock`), allocate caller-owned DMA channels statically, register class drivers, and drive `hcd.handle_irq()` + `host.poll()` from a single execution context (no hidden globals, zero heap):
+Iris has **zero OS dependencies and zero hidden globals**. On any MCU or RTOS you only implement:
+1. `iris::pal::monotonic_clock` (1 µs timer) and `dwc2_mmio` / `chipidea::mmio_bus` (or `pal::device_controller` / `pal::host_controller` for custom silicon).
+2. One serialized superloop or USB RTOS task woken from the hardware USB ISR (`vTaskNotifyGiveFromISR`, `tx_event_flags_set`, `k_sem_give`, or bare-metal flag) calling `controller.handle_irq()` and `stack.poll()`.
 
-```cpp
-#include "iris/class/msc/msc_host.hpp"
-#include "iris/drivers/dwc2/dwc2_hcd.hpp"
-#include "iris/host/host_stack.hpp"
-#include "iris/host/hub_host.hpp"
-#include "iris/pal/monotonic_clock.hpp"
+See **[`examples/README.md`](examples/README.md)** for side-by-side Bare-Metal, FreeRTOS, ThreadX, and Zephyr ISR+task templates, plus real bootable ARMv7-A harnesses in [`tests/qemu/raspi2b_dwc2/main.cpp`](tests/qemu/raspi2b_dwc2/main.cpp) and [`tests/qemu/zynq_chipidea/main.cpp`](tests/qemu/zynq_chipidea/main.cpp).
 
-#include <array>
+### 3. Runnable Examples (`examples/`)
 
-struct board_clock final : iris::pal::monotonic_clock {
-    [[nodiscard]] iris::core::timestamp_us now_us() const noexcept override { return read_hw_timer_us(); }
-};
+Every example is zero-heap, compiled and run in CI (including ASan + UBSan), and runnable locally via `./tools/build.sh examples`:
 
-struct board_dwc2_mmio final : iris::drivers::dwc2::dwc2_mmio {
-    [[nodiscard]] uint32_t read32(uint32_t off) noexcept override {
-        return *reinterpret_cast<volatile uint32_t*>(k_dwc2_base + off);
-    }
-    void write32(uint32_t off, uint32_t val) noexcept override {
-        *reinterpret_cast<volatile uint32_t*>(k_dwc2_base + off) = val;
-    }
-    [[nodiscard]] uint32_t to_dma(const void* ptr) noexcept override {
-        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
-    }
-    void delay_us(uint32_t us) noexcept override { busy_wait_us(us); }
-};
-
-// Caller-owned DMA channel storage (place in coherent/non-cacheable RAM).
-alignas(64) std::array<iris::drivers::dwc2::dwc2_channel,
-                       iris::drivers::dwc2::dwc2_hcd::k_max_channels> g_channels{};
-alignas(64) std::array<uint8_t, 512U> g_sector{};
-
-void run_usb_host() noexcept {
-    board_clock clock;
-    board_dwc2_mmio mmio;
-    iris::drivers::dwc2::dwc2_hcd hcd(mmio, g_channels, iris::usb::speed::high);
-    iris::host::host_stack<4U> host(hcd, clock);
-
-    iris::host::hub_host hub(host);
-    iris::msc::msc_host msc(host);
-    if (host.register_class_driver(0x09U, 0xFFU, 0xFFU, hub) != iris::core::error::ok ||
-        host.register_class_driver(0x08U, 0x06U, 0x50U, msc) != iris::core::error::ok ||
-        host.start() != iris::core::error::ok) {
-        return;
-    }
-
-    for (;;) {
-        hcd.handle_irq();
-        if (host.poll() != iris::core::error::ok) {
-            break;
-        }
-        if (msc.state() == iris::msc::msc_host_state::ready) {
-            // Read LBA 0 (1 block = 512 B) asynchronously; completion fires via msc_host_listener.
-            if (msc.read_blocks(0U, 1U, g_sector) == iris::core::error::ok) {
-                break;
-            }
-        }
-    }
-}
-```
-
-Full working bare-metal host harnesses live in [`tests/qemu/raspi2b_dwc2/main.cpp`](tests/qemu/raspi2b_dwc2/main.cpp) (DWC2 + Hub + MSC/HID/RNDIS) and [`tests/qemu/zynq_chipidea/main.cpp`](tests/qemu/zynq_chipidea/main.cpp) (ChipIdea EHCI + MSC).
-
-### 3. Example: USB Device (DWC2 DCD + Chapter 9 Stack + Class Handler)
-
-Wire a `pal::device_controller` (such as `dwc2_dcd` or `chipidea_dcd`), a `descriptor_provider` (or `iris::composite::descriptor_provider`), and one or more `control_handler` class drivers (`bot_device`, `acm_device`, `ecm_device`, `ncm_device`, `rndis_device`, `hid_device`, `dfu_device`, `uac_device`, `uvc_device`):
-
-```cpp
-#include "iris/class/cdc/acm.hpp"
-#include "iris/device/device_stack.hpp"
-#include "iris/drivers/dwc2/dwc2_dcd.hpp"
-
-void run_usb_device(iris::drivers::dwc2::dwc2_mmio& mmio,
-                    const iris::device::descriptor_provider& descriptors) noexcept {
-    iris::drivers::dwc2::dwc2_dcd dcd(mmio, iris::usb::speed::high);
-    iris::device::device_stack<4U, 4U, 512U> stack(dcd, descriptors);
-    iris::cdc::acm_device acm;
-
-    if (stack.register_interface_handler(0U, acm) != iris::core::error::ok ||
-        stack.register_interface_handler(1U, acm) != iris::core::error::ok ||
-        stack.start() != iris::core::error::ok) {
-        return;
-    }
-
-    for (;;) {
-        dcd.handle_irq();
-        if (stack.poll() != iris::core::error::ok) {
-            break;
-        }
-    }
-}
-```
-
-Complete runnable implementations of **8 USB device profiles** (`msc`, `acm`, `ecm`, `ncm`, `rndis`, `hid`, `composite` IAD, and `dfu`) live in [`usblab/usblab_server.cpp`](usblab/usblab_server.cpp).
-
-### 4. Porting to a New MCU or Custom USB Controller
-
-- **Using DWC2 (STM32F4/F7/H7, Raspberry Pi, ESP32-S2/S3) or ChipIdea (NXP i.MX RT, Zynq-7000):** Initialize your board's USB clocks, PHY, and VBUS first, then implement `iris::drivers::dwc2::dwc2_mmio` or `iris::drivers::chipidea::mmio_bus` (MMIO read/write, DMA address translation, cache clean/invalidate).
-- **Using another silicon controller:** Implement `iris::pal::device_controller` and/or `iris::pal::host_controller` — the entire upper stack and all class drivers work unchanged.
-- **Threading contract:** All `stack.poll()`, controller `handle_irq()`, and class driver calls must run from a single serialized context (bare-metal superloop or a dedicated USB RTOS task woken from the hardware ISR).
+| # | Example | Demonstrates |
+| :-: | :--- | :--- |
+| 01 | [`01_cdc_acm_serial.cpp`](examples/01_cdc_acm_serial.cpp) | Virtual COM port (`acm_device` ↔ `acm_host`, `115200 8N1`, echo) |
+| 02 | [`02_msc_flash_drive.cpp`](examples/02_msc_flash_drive.cpp) | Flash Drive (`bot_device` + `scsi_block_device` + `block_store` ↔ `msc_host`) |
+| 03 | [`03_hid_keyboard.cpp`](examples/03_hid_keyboard.cpp) | HID Boot Keyboard (`hid_device` ↔ `hid_host`, keystrokes + Caps Lock LED) |
+| 04 | [`04_usb_ethernet.cpp`](examples/04_usb_ethernet.cpp) | USB Ethernet (`ncm_device` ↔ `ncm_host` + `bridge::network_interface`) |
+| 05 | [`05_dfu_firmware_update.cpp`](examples/05_dfu_firmware_update.cpp) | DFU 1.1 Bootloader (`dfu_device` + `firmware_store`: detach → flash → verify) |
+| 06 | [`06_uac_audio_stream.cpp`](examples/06_uac_audio_stream.cpp) | USB Audio 2.0 (`uac_device` ↔ `uac_host` duplex 48 kHz PCM + volume) |
+| 07 | [`07_uvc_camera_stream.cpp`](examples/07_uvc_camera_stream.cpp) | USB Camera 1.5 (`uvc_device` ↔ `uvc_host` Probe/Commit + YUY2 frame) |
+| 08 | [`08_composite_iad.cpp`](examples/08_composite_iad.cpp) | Composite IAD (`configuration_builder` + `composite_provider`: ACM + HID) |
+| 09 | [`09_otg_dual_role.cpp`](examples/09_otg_dual_role.cpp) | USB OTG 2.0 (`otg_fsm` A-device ↔ B-device HNP role swap) |
+| 10 | [`10_rtos_and_hardware_port.cpp`](examples/10_rtos_and_hardware_port.cpp) | MCU `dwc2_mmio` + `dwc2_dcd` + RTOS ISR-to-task wake pattern |
 
 ## Quick Start
 
@@ -217,15 +138,16 @@ nix develop
 
 ### Convenience Scripts (`tools/build.sh` & `tools/release.sh`)
 
-Run builds, tests, ARM cross-compilation, QEMU validation, and releases with one command:
+Run builds, tests, examples, ARM cross-compilation, QEMU validation, and releases with one command:
 
 ```bash
 # Full local verification (host-debug + host-sanitizers + MinSizeRel no-alloc + ARM Cortex-M4/A9)
 ./tools/build.sh
 
 # Individual targets
-./tools/build.sh debug          # Configure, build, and run all 1,131 host-debug tests
-./tools/build.sh sanitizers     # Run all 1,131 tests under ASan + UBSan
+./tools/build.sh debug          # Configure, build, and run all 1,141 host-debug tests & examples
+./tools/build.sh sanitizers     # Run all 1,141 tests & examples under ASan + UBSan
+./tools/build.sh examples       # Build and run all 10 runnable examples under examples/
 ./tools/build.sh release        # MinSizeRel (-DIRIS_BUILD_TESTS=OFF) + iris_verify_no_alloc + footprint
 ./tools/build.sh arm            # Cross-compile ARM Cortex-M4F & Cortex-A9 + no-alloc + footprint
 ./tools/build.sh fuzz           # Build all 8 Clang libFuzzer targets
@@ -251,7 +173,7 @@ Every merged PR into `main` automatically runs [`.github/workflows/release.yml`]
 
 ### Direct CMake / CTest Commands
 
-Build and run all **1,131** tests (Debug and ASan + UBSan):
+Build and run all **1,141** tests & examples (Debug and ASan + UBSan):
 
 ```bash
 cmake --preset host-debug && cmake --build --preset host-debug && ctest --preset host-debug --output-on-failure

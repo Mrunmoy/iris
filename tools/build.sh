@@ -19,6 +19,7 @@ Commands:
   sanitizers      Configure, build, and test host-sanitizers preset (ASan + UBSan)
   release         Build MinSizeRel (-DIRIS_BUILD_TESTS=OFF), verify no-alloc, report footprint
   arm             Cross-compile arm-cortex-m4 & arm-cortex-a9, verify no-alloc, report footprint
+  examples        Build and run all 10 runnable examples under examples/
   fuzz            Build all 8 Clang libFuzzer targets (build/clang-fuzz)
   qemu-arm        Run bare-metal ARMv7-A QEMU silicon tests (raspi2b DWC2 + Zynq ChipIdea)
   qemu-linux      Run unprivileged Linux 6.6.68 USB/IP tests in QEMU/KVM
@@ -71,8 +72,8 @@ cmd_format() {
     else
         collect_cpp_files | xargs "${fmt_cmd}" --dry-run --Werror
     fi
-    ! grep -rn '#include.*\.\.' src/ fuzz/ bench/ usblab/ tests/
-    ! grep -rn '(void)' src/ fuzz/ bench/ usblab/ tests/
+    ! grep -rn '#include.*\.\.' src/ examples/ fuzz/ bench/ usblab/ tests/
+    ! grep -rn '(void)' src/ examples/ fuzz/ bench/ usblab/ tests/
     echo "[build] Static hygiene passed."
 }
 
@@ -123,6 +124,13 @@ cmd_arm() {
     '
 }
 
+cmd_examples() {
+    echo "=== [build] Building and running all examples ==="
+    cmake --preset host-debug
+    cmake --build --preset host-debug -j
+    ctest --preset host-debug -L examples --output-on-failure -V
+}
+
 cmd_fuzz() {
     echo "=== [build] Clang libFuzzer targets ==="
     run_with_clang '
@@ -163,6 +171,7 @@ case "${CMD}" in
     sanitizers) cmd_sanitizers ;;
     release)    cmd_release ;;
     arm)        cmd_arm ;;
+    examples)   cmd_examples ;;
     fuzz)       cmd_fuzz ;;
     qemu-arm)   cmd_qemu_arm ;;
     qemu-linux) cmd_qemu_linux ;;
