@@ -13,8 +13,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-# iris
-
 Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack designed for bare-metal microcontrollers, RTOS environments, and hardware-free Linux host simulation.
 
 ## Design Pillars
