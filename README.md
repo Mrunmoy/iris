@@ -1,11 +1,19 @@
-# iris
+<p align="center">
+  <img src="assets/banner.png" alt="Iris — Native C++20 Embedded USB 2.0 Host, Device &amp; OTG Stack" width="100%">
+</p>
 
-[![CI](https://github.com/Mrunmoy/iris/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/iris/actions/workflows/ci.yml)
-![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
-![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-99.6%20KiB-informational)
-![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
+<p align="center">
+  <a href="https://github.com/Mrunmoy/iris/actions/workflows/ci.yml"><img src="https://github.com/Mrunmoy/iris/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Mrunmoy/iris/releases"><img src="https://img.shields.io/github/v/release/Mrunmoy/iris?label=release" alt="Release"></a>
+  <img src="https://img.shields.io/badge/C%2B%2B-20-blue" alt="C++20">
+  <img src="https://img.shields.io/badge/platforms-ARM%20Cortex--M4F%20%7C%20ARM%20Cortex--A9%20%7C%20Linux-informational" alt="Platforms">
+  <img src="https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen" alt="Zero Heap Alloc">
+  <img src="https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-99.6%20KiB-informational" alt="ARM Cortex-M4F Flash">
+  <img src="https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen" alt="Sanitizers">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
+</p>
+
+# iris
 
 Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack designed for bare-metal microcontrollers, RTOS environments, and hardware-free Linux host simulation.
 
