@@ -344,8 +344,7 @@ bool ulpi_read(zedboard_chipidea_bus& bus, std::uint8_t addr, std::uint8_t& out)
             }
         }
     }
-    bus.write32(k_usb_ulpiviewport,
-                (1U << 30U) | (static_cast<std::uint32_t>(addr) << 16U));
+    bus.write32(k_usb_ulpiviewport, (1U << 30U) | (static_cast<std::uint32_t>(addr) << 16U));
     for (std::uint32_t i = 0U; i < 100'000U; ++i)
     {
         const std::uint32_t v = bus.read32(k_usb_ulpiviewport);
@@ -380,8 +379,8 @@ void check(const char* name, bool ok) noexcept
 
 // ── Static Buffers & Iris Stack Instances (Zero Dynamic Alloc) ──
 __attribute__((section(".dma_nc"), aligned(64))) std::array<std::uint8_t, 4096U> g_dma_nc_buf{};
-__attribute__((section(".dma_cache_test"), aligned(64)))
-std::array<std::uint8_t, 4096U> g_cache_test_buf{};
+__attribute__((section(".dma_cache_test"), aligned(64))) std::array<std::uint8_t, 4096U>
+    g_cache_test_buf{};
 
 // Strongly-Ordered VA alias to g_cache_test_buf (mapped in startup.s at VA 0x20000000).
 constexpr std::uintptr_t k_so_alias_base = 0x2000'0000U;
@@ -442,8 +441,14 @@ public:
 class dummy_net final : public iris::bridge::network_interface
 {
 public:
-    iris::core::error link_up() noexcept override { return iris::core::error::ok; }
-    iris::core::error link_down() noexcept override { return iris::core::error::ok; }
+    iris::core::error link_up() noexcept override
+    {
+        return iris::core::error::ok;
+    }
+    iris::core::error link_down() noexcept override
+    {
+        return iris::core::error::ok;
+    }
     iris::core::error send_frame(std::span<const std::uint8_t>) noexcept override
     {
         return iris::core::error::ok;
@@ -452,7 +457,10 @@ public:
     {
         return iris::core::error::would_block;
     }
-    const std::array<std::uint8_t, 6U>& mac_address() const noexcept override { return m_mac; }
+    const std::array<std::uint8_t, 6U>& mac_address() const noexcept override
+    {
+        return m_mac;
+    }
 
 private:
     std::array<std::uint8_t, 6U> m_mac{0x02U, 0x12U, 0x34U, 0x56U, 0x78U, 0x9AU};
@@ -473,8 +481,7 @@ iris::hid::hid_host g_hid_host(g_host_stack);
 
 void run_cache_benchmark_for_size(std::size_t bytes) noexcept
 {
-    volatile std::uint8_t* so_alias =
-        reinterpret_cast<volatile std::uint8_t*>(k_so_alias_base);
+    volatile std::uint8_t* so_alias = reinterpret_cast<volatile std::uint8_t*>(k_so_alias_base);
 
     // 1. Verify cache_clean (CPU cached write -> SO DDR read)
     const std::uint8_t pat_a = static_cast<std::uint8_t>(0xA0U ^ (bytes & 0xFFU));
@@ -660,7 +667,8 @@ extern "C" int main()
     uart_puts(")\n");
 
     check("SLCR.USB0_CLK_CTRL unmodified & SRCSEL[2]==1",
-          slcr_usb0_clk_before == slcr_usb0_clk_after && ((slcr_usb0_clk_after >> 4U) & 0x4U) != 0U);
+          slcr_usb0_clk_before == slcr_usb0_clk_after &&
+              ((slcr_usb0_clk_after >> 4U) & 0x4U) != 0U);
     check("SLCR.APER_CLK_CTRL.USB0=1 & USB_RST_CTRL.USB0=0",
           ((slcr_aper_after & (1U << 2U)) != 0U) && ((slcr_usb_rst_after & 1U) == 0U));
 
@@ -679,18 +687,30 @@ extern "C" int main()
     const std::uint32_t reg_otgsc = g_bus.read32(k_usb_otgsc);
     const std::uint32_t reg_usbmode = g_bus.read32(iris::drivers::chipidea::regs::USBMODE);
 
-    uart_puts("  ID        = "); uart_put_hex32(reg_id);
-    uart_puts("  HWGENERAL = "); uart_put_hex32(reg_hwgen);
-    uart_puts("\n  HWHOST    = "); uart_put_hex32(reg_hwhost);
-    uart_puts("  HWDEVICE  = "); uart_put_hex32(reg_hwdev);
-    uart_puts("\n  CAPLENGTH = "); uart_put_hex32(reg_caplen);
-    uart_puts("  HCSPARAMS = "); uart_put_hex32(reg_hcsparams);
-    uart_puts("\n  HCCPARAMS = "); uart_put_hex32(reg_hccparams);
-    uart_puts("  DCIVERSION= "); uart_put_hex32(reg_dciver);
-    uart_puts("\n  DCCPARAMS = "); uart_put_hex32(reg_dccparams);
-    uart_puts("  PORTSC1   = "); uart_put_hex32(reg_portsc1);
-    uart_puts("\n  OTGSC     = "); uart_put_hex32(reg_otgsc);
-    uart_puts("  USBMODE   = "); uart_put_hex32(reg_usbmode);
+    uart_puts("  ID        = ");
+    uart_put_hex32(reg_id);
+    uart_puts("  HWGENERAL = ");
+    uart_put_hex32(reg_hwgen);
+    uart_puts("\n  HWHOST    = ");
+    uart_put_hex32(reg_hwhost);
+    uart_puts("  HWDEVICE  = ");
+    uart_put_hex32(reg_hwdev);
+    uart_puts("\n  CAPLENGTH = ");
+    uart_put_hex32(reg_caplen);
+    uart_puts("  HCSPARAMS = ");
+    uart_put_hex32(reg_hcsparams);
+    uart_puts("\n  HCCPARAMS = ");
+    uart_put_hex32(reg_hccparams);
+    uart_puts("  DCIVERSION= ");
+    uart_put_hex32(reg_dciver);
+    uart_puts("\n  DCCPARAMS = ");
+    uart_put_hex32(reg_dccparams);
+    uart_puts("  PORTSC1   = ");
+    uart_put_hex32(reg_portsc1);
+    uart_puts("\n  OTGSC     = ");
+    uart_put_hex32(reg_otgsc);
+    uart_puts("  USBMODE   = ");
+    uart_put_hex32(reg_usbmode);
     uart_puts("\n");
 
     check("ChipIdea ID valid (non-zero, non-0xFFFFFFFF)",
@@ -699,34 +719,44 @@ extern "C" int main()
     // ── Phase 4: Initialize chipidea_dcd & Audit TI TUSB1210 ULPI PHY ──
     uart_puts("\n[PHASE 4] TI TUSB1210 ULPI PHY Registers (via ULPIVIEWPORT 0x170)\n");
     const std::uint32_t ulpi_pre = g_bus.read32(k_usb_ulpiviewport);
-    uart_puts("  Pre-init ULPIVIEWPORT="); uart_put_hex32(ulpi_pre);
-    uart_puts(" (ULPISS="); uart_put_u32((ulpi_pre >> 27U) & 1U);
+    uart_puts("  Pre-init ULPIVIEWPORT=");
+    uart_put_hex32(ulpi_pre);
+    uart_puts(" (ULPISS=");
+    uart_put_u32((ulpi_pre >> 27U) & 1U);
     uart_puts(")\n");
 
-    // Initialize Iris chipidea_dcd (resets controller & sets Device|SLOM; NEVER touches ULPIVIEWPORT)
+    // Initialize Iris chipidea_dcd (resets controller & sets Device|SLOM; NEVER touches
+    // ULPIVIEWPORT)
     g_bus.ulpi_writes = 0U;
     const auto dcd_init_err = g_dcd.init();
     const std::uint32_t dcd_ulpi_writes = g_bus.ulpi_writes;
 
     std::uint8_t vid_lo = 0U, vid_hi = 0U, pid_lo = 0U, pid_hi = 0U;
     std::uint8_t func_ctrl = 0U, ifc_ctrl = 0U, otg_ctrl = 0U, int_sts = 0U, dbg = 0U;
-    const bool ulpi_ok =
-        ulpi_read(g_bus, 0x00U, vid_lo) && ulpi_read(g_bus, 0x01U, vid_hi) &&
-        ulpi_read(g_bus, 0x02U, pid_lo) && ulpi_read(g_bus, 0x03U, pid_hi) &&
-        ulpi_read(g_bus, 0x04U, func_ctrl) && ulpi_read(g_bus, 0x07U, ifc_ctrl) &&
-        ulpi_read(g_bus, 0x0AU, otg_ctrl) && ulpi_read(g_bus, 0x13U, int_sts) &&
-        ulpi_read(g_bus, 0x15U, dbg);
+    const bool ulpi_ok = ulpi_read(g_bus, 0x00U, vid_lo) && ulpi_read(g_bus, 0x01U, vid_hi) &&
+                         ulpi_read(g_bus, 0x02U, pid_lo) && ulpi_read(g_bus, 0x03U, pid_hi) &&
+                         ulpi_read(g_bus, 0x04U, func_ctrl) && ulpi_read(g_bus, 0x07U, ifc_ctrl) &&
+                         ulpi_read(g_bus, 0x0AU, otg_ctrl) && ulpi_read(g_bus, 0x13U, int_sts) &&
+                         ulpi_read(g_bus, 0x15U, dbg);
 
     const std::uint16_t vid = static_cast<std::uint16_t>((vid_hi << 8U) | vid_lo);
     const std::uint16_t pid = static_cast<std::uint16_t>((pid_hi << 8U) | pid_lo);
-    uart_puts("  ULPI_OK="); uart_put_u32(ulpi_ok ? 1U : 0U);
-    uart_puts(" VID="); uart_put_hex32(vid);
-    uart_puts(" PID="); uart_put_hex32(pid);
-    uart_puts("\n  FUNC_CTRL(0x04)="); uart_put_hex8(func_ctrl);
-    uart_puts(" IFC_CTRL(0x07)="); uart_put_hex8(ifc_ctrl);
-    uart_puts(" OTG_CTRL(0x0A)="); uart_put_hex8(otg_ctrl);
-    uart_puts("\n  USB_INT_STS(0x13)="); uart_put_hex8(int_sts);
-    uart_puts(" DEBUG(0x15)="); uart_put_hex8(dbg);
+    uart_puts("  ULPI_OK=");
+    uart_put_u32(ulpi_ok ? 1U : 0U);
+    uart_puts(" VID=");
+    uart_put_hex32(vid);
+    uart_puts(" PID=");
+    uart_put_hex32(pid);
+    uart_puts("\n  FUNC_CTRL(0x04)=");
+    uart_put_hex8(func_ctrl);
+    uart_puts(" IFC_CTRL(0x07)=");
+    uart_put_hex8(ifc_ctrl);
+    uart_puts(" OTG_CTRL(0x0A)=");
+    uart_put_hex8(otg_ctrl);
+    uart_puts("\n  USB_INT_STS(0x13)=");
+    uart_put_hex8(int_sts);
+    uart_puts(" DEBUG(0x15)=");
+    uart_put_hex8(dbg);
     uart_puts("\n");
 
     check("TI TUSB1210 ULPI PHY detected (VID=0x0451, PID=0x1507)",
@@ -739,23 +769,40 @@ extern "C" int main()
     const std::uint32_t post_usbmode = g_bus.read32(iris::drivers::chipidea::regs::USBMODE);
     const std::uint32_t post_usbcmd = g_bus.read32(iris::drivers::chipidea::regs::USBCMD);
 
-    uart_puts("  Post-dcd.init(): USBMODE="); uart_put_hex32(post_usbmode);
-    uart_puts(" USBCMD="); uart_put_hex32(post_usbcmd);
-    uart_puts(" PORTSC1="); uart_put_hex32(post_portsc1);
-    uart_puts(" OTGSC="); uart_put_hex32(post_otgsc);
-    uart_puts("\n  TUSB1210 OTG_CTRL="); uart_put_hex8(otg_ctrl);
-    uart_puts(" (IDPU="); uart_put_u32(otg_ctrl & 1U);
-    uart_puts(" DPPD="); uart_put_u32((otg_ctrl >> 1U) & 1U);
-    uart_puts(" DMPD="); uart_put_u32((otg_ctrl >> 2U) & 1U);
-    uart_puts(" DRVVBUS="); uart_put_u32((otg_ctrl >> 5U) & 1U);
-    uart_puts(" DRVVBUSEXT="); uart_put_u32((otg_ctrl >> 6U) & 1U);
-    uart_puts(")\n  PORTSC1: PP="); uart_put_u32((post_portsc1 >> 12U) & 1U);
-    uart_puts(" PTS="); uart_put_u32((post_portsc1 >> 30U) & 3U);
-    uart_puts(" OTGSC: IDPU="); uart_put_u32((post_otgsc >> 5U) & 1U);
-    uart_puts(" ID="); uart_put_u32((post_otgsc >> 8U) & 1U);
-    uart_puts(" AVV="); uart_put_u32((post_otgsc >> 9U) & 1U);
-    uart_puts(" BSV="); uart_put_u32((post_otgsc >> 11U) & 1U);
-    uart_puts(" dcd_ulpi_writes="); uart_put_u32(dcd_ulpi_writes);
+    uart_puts("  Post-dcd.init(): USBMODE=");
+    uart_put_hex32(post_usbmode);
+    uart_puts(" USBCMD=");
+    uart_put_hex32(post_usbcmd);
+    uart_puts(" PORTSC1=");
+    uart_put_hex32(post_portsc1);
+    uart_puts(" OTGSC=");
+    uart_put_hex32(post_otgsc);
+    uart_puts("\n  TUSB1210 OTG_CTRL=");
+    uart_put_hex8(otg_ctrl);
+    uart_puts(" (IDPU=");
+    uart_put_u32(otg_ctrl & 1U);
+    uart_puts(" DPPD=");
+    uart_put_u32((otg_ctrl >> 1U) & 1U);
+    uart_puts(" DMPD=");
+    uart_put_u32((otg_ctrl >> 2U) & 1U);
+    uart_puts(" DRVVBUS=");
+    uart_put_u32((otg_ctrl >> 5U) & 1U);
+    uart_puts(" DRVVBUSEXT=");
+    uart_put_u32((otg_ctrl >> 6U) & 1U);
+    uart_puts(")\n  PORTSC1: PP=");
+    uart_put_u32((post_portsc1 >> 12U) & 1U);
+    uart_puts(" PTS=");
+    uart_put_u32((post_portsc1 >> 30U) & 3U);
+    uart_puts(" OTGSC: IDPU=");
+    uart_put_u32((post_otgsc >> 5U) & 1U);
+    uart_puts(" ID=");
+    uart_put_u32((post_otgsc >> 8U) & 1U);
+    uart_puts(" AVV=");
+    uart_put_u32((post_otgsc >> 9U) & 1U);
+    uart_puts(" BSV=");
+    uart_put_u32((post_otgsc >> 11U) & 1U);
+    uart_puts(" dcd_ulpi_writes=");
+    uart_put_u32(dcd_ulpi_writes);
     uart_puts("\n");
 
     check("chipidea_dcd::init() OK & USBMODE==Device|SLOM (0x0A)",
@@ -772,8 +819,10 @@ extern "C" int main()
     const auto dcd_caps = g_dcd.capabilities();
     const std::uint32_t eplist = g_bus.read32(iris::drivers::chipidea::regs::ENDPTLISTADDR);
     const std::uint32_t epctrl0 = g_bus.read32(iris::drivers::chipidea::regs::ENDPTCTRL);
-    uart_puts("  ENDPTLISTADDR="); uart_put_hex32(eplist);
-    uart_puts(" ENDPTCTRL0="); uart_put_hex32(epctrl0);
+    uart_puts("  ENDPTLISTADDR=");
+    uart_put_hex32(eplist);
+    uart_puts(" ENDPTCTRL0=");
+    uart_put_hex32(epctrl0);
     uart_puts("\n");
 
     check("dcd.capabilities() HS & 8 EPs & 2KiB-aligned ENDPTLISTADDR",
@@ -797,8 +846,7 @@ extern "C" int main()
             open_ok = false;
             break;
         }
-        const std::uint32_t ctrl =
-            g_bus.read32(iris::drivers::chipidea::regs::ENDPTCTRL + 4U * ep);
+        const std::uint32_t ctrl = g_bus.read32(iris::drivers::chipidea::regs::ENDPTCTRL + 4U * ep);
         const std::uint32_t expected_type = static_cast<std::uint32_t>(type);
         if ((ctrl & iris::drivers::chipidea::regs::ENDPTCTRL_RXE) == 0U ||
             (ctrl & iris::drivers::chipidea::regs::ENDPTCTRL_TXE) == 0U ||
@@ -825,13 +873,14 @@ extern "C" int main()
     }
     const std::uint32_t epstat_primed = g_bus.read32(iris::drivers::chipidea::regs::ENDPTSTAT);
     const std::uint32_t epprime_after = g_bus.read32(iris::drivers::chipidea::regs::ENDPTPRIME);
-    uart_puts("  After EP1..7 submit: ENDPTSTAT="); uart_put_hex32(epstat_primed);
-    uart_puts(" ENDPTPRIME="); uart_put_hex32(epprime_after);
+    uart_puts("  After EP1..7 submit: ENDPTSTAT=");
+    uart_put_hex32(epstat_primed);
+    uart_puts(" ENDPTPRIME=");
+    uart_put_hex32(epprime_after);
     uart_puts("\n");
     // Double-submit on already-pending EP1 IN must return busy (bounded single-pending per EP)
-    const bool busy_ok =
-        (g_dcd.submit_transfer(iris::usb::endpoint_address{0x81U}, g_ep_buf) ==
-         iris::core::error::busy);
+    const bool busy_ok = (g_dcd.submit_transfer(iris::usb::endpoint_address{0x81U}, g_ep_buf) ==
+                          iris::core::error::busy);
     check("submit_transfer EP1..EP7 -> ENDPTSTAT HW bits set & double-submit returns busy",
           submit_ok && busy_ok && ((epstat_primed | epprime_after) & 0x00FE00FEU) != 0U);
 
@@ -840,8 +889,10 @@ extern "C" int main()
     const std::uint32_t ctrl1_stalled = g_bus.read32(iris::drivers::chipidea::regs::ENDPTCTRL + 4U);
     const auto clear_in = g_dcd.clear_stall(iris::usb::endpoint_address{0x81U});
     const std::uint32_t ctrl1_cleared = g_bus.read32(iris::drivers::chipidea::regs::ENDPTCTRL + 4U);
-    uart_puts("  EP1 stall: ENDPTCTRL1="); uart_put_hex32(ctrl1_stalled);
-    uart_puts(" -> cleared="); uart_put_hex32(ctrl1_cleared);
+    uart_puts("  EP1 stall: ENDPTCTRL1=");
+    uart_put_hex32(ctrl1_stalled);
+    uart_puts(" -> cleared=");
+    uart_put_hex32(ctrl1_cleared);
     uart_puts("\n");
     check("stall_endpoint & clear_stall -> ENDPTCTRL1.TXS set & cleared in HW",
           stall_in == iris::core::error::ok && clear_in == iris::core::error::ok &&
@@ -877,8 +928,10 @@ extern "C" int main()
         }
     }
     const std::uint32_t epstat_after_disc = g_bus.read32(iris::drivers::chipidea::regs::ENDPTSTAT);
-    uart_puts("  disconnect(): cancelled="); uart_put_u32(disc_cancelled);
-    uart_puts(" ENDPTSTAT="); uart_put_hex32(epstat_after_disc);
+    uart_puts("  disconnect(): cancelled=");
+    uart_put_u32(disc_cancelled);
+    uart_puts(" ENDPTSTAT=");
+    uart_put_hex32(epstat_after_disc);
     uart_puts("\n");
     check("disconnect() -> HW flush clears ENDPTSTAT & reclaims all 12 transfers",
           disc_err == iris::core::error::ok && disc_cancelled == 12U && epstat_after_disc == 0U);
@@ -913,12 +966,18 @@ extern "C" int main()
     }
     const std::uint32_t hcd_usbsts_on = g_bus.read32(iris::drivers::chipidea::regs::USBSTS);
 
-    uart_puts("  hcd.init(): USBMODE="); uart_put_hex32(hcd_usbmode);
-    uart_puts(" PORTSC1="); uart_put_hex32(hcd_portsc1);
-    uart_puts(" ASYNCLIST="); uart_put_hex32(hcd_asynclist);
-    uart_puts("\n  USBCMD="); uart_put_hex32(hcd_usbcmd);
-    uart_puts(" USBSTS="); uart_put_hex32(hcd_usbsts_on);
-    uart_puts(" ASS="); uart_put_u32(ass_on ? 1U : 0U);
+    uart_puts("  hcd.init(): USBMODE=");
+    uart_put_hex32(hcd_usbmode);
+    uart_puts(" PORTSC1=");
+    uart_put_hex32(hcd_portsc1);
+    uart_puts(" ASYNCLIST=");
+    uart_put_hex32(hcd_asynclist);
+    uart_puts("\n  USBCMD=");
+    uart_put_hex32(hcd_usbcmd);
+    uart_puts(" USBSTS=");
+    uart_put_hex32(hcd_usbsts_on);
+    uart_puts(" ASS=");
+    uart_put_u32(ass_on ? 1U : 0U);
     uart_puts("\n");
 
     check("chipidea_hcd::init() OK, USBMODE==Host(3), PORTSC1.PP==0 (VBUS OFF)",
@@ -961,8 +1020,10 @@ extern "C" int main()
             }
         }
     }
-    uart_puts("  IAAD->AAI doorbell reclamation: ok="); uart_put_u32(doorbell_ok ? 1U : 0U);
-    uart_puts(" latency_us="); uart_put_u32(doorbell_us);
+    uart_puts("  IAAD->AAI doorbell reclamation: ok=");
+    uart_put_u32(doorbell_ok ? 1U : 0U);
+    uart_puts(" latency_us=");
+    uart_put_u32(doorbell_us);
     uart_puts("\n");
     check("EHCI IAAD -> HW AAI doorbell reclamation on Zynq-7020 silicon", doorbell_ok);
 
@@ -982,22 +1043,24 @@ extern "C" int main()
     check("EHCI Async Schedule Disable (ASE=0) -> HW USBSTS.ASS==0", ass_off);
 
     // Park USB0 in SAFE stopped Device mode with VBUS OFF!
-    (void)iris::drivers::chipidea::reset_controller(g_bus);
+    const bool park_reset_ok = iris::drivers::chipidea::reset_controller(g_bus);
     g_bus.write32(iris::drivers::chipidea::regs::USBMODE,
                   iris::drivers::chipidea::regs::USBMODE_CM_DEVICE |
                       iris::drivers::chipidea::regs::USBMODE_SLOM);
     std::uint8_t final_otg = 0U;
-    (void)ulpi_read(g_bus, 0x0AU, final_otg);
+    const bool final_otg_ok = ulpi_read(g_bus, 0x0AU, final_otg);
     const std::uint32_t final_portsc1 = g_bus.read32(iris::drivers::chipidea::regs::PORTSC1);
     check("Final safe park: Device mode, USBCMD.RS==0, PP==0, DRVVBUS==0",
-          (g_bus.read32(iris::drivers::chipidea::regs::USBCMD) & 1U) == 0U &&
+          park_reset_ok && final_otg_ok &&
+              (g_bus.read32(iris::drivers::chipidea::regs::USBCMD) & 1U) == 0U &&
               (final_portsc1 & iris::drivers::chipidea::regs::PORTSC_PP) == 0U &&
               (final_otg & 0x60U) == 0U);
 
     // ── Phase 8: Real ARM Cortex-A9 L1 + PL310 L2 Cache Coherency & Benchmark ──
     uart_puts("\n[PHASE 8] Cortex-A9 L1 + PL310 L2 Cache Coherency & Benchmark\n");
     uart_puts("  .dma_nc VA/PA=");
-    uart_put_hex32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_dma_nc_buf.data())));
+    uart_put_hex32(
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_dma_nc_buf.data())));
     uart_puts("  .dma_cache_test PA=");
     uart_put_hex32(
         static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_cache_test_buf.data())));
@@ -1024,14 +1087,17 @@ extern "C" int main()
     }
     const std::uint32_t stack_total =
         static_cast<std::uint32_t>(__sys_stack_end - __sys_stack_start) * 4U;
-    const std::uint32_t stack_used =
-        static_cast<std::uint32_t>(__sys_stack_end - sp_ptr) * 4U;
+    const std::uint32_t stack_used = static_cast<std::uint32_t>(__sys_stack_end - sp_ptr) * 4U;
 
     uart_puts("\n[PHASE 9] Stack Canary & DMA Cache Hook Telemetry\n");
-    uart_puts("  SYS_STACK_USED="); uart_put_u32(stack_used);
-    uart_puts(" / "); uart_put_u32(stack_total);
-    uart_puts(" bytes | bus.cache_clean="); uart_put_u32(g_bus.clean_calls);
-    uart_puts(" bus.cache_inv="); uart_put_u32(g_bus.inv_calls);
+    uart_puts("  SYS_STACK_USED=");
+    uart_put_u32(stack_used);
+    uart_puts(" / ");
+    uart_put_u32(stack_total);
+    uart_puts(" bytes | bus.cache_clean=");
+    uart_put_u32(g_bus.clean_calls);
+    uart_puts(" bus.cache_inv=");
+    uart_put_u32(g_bus.inv_calls);
     uart_puts("\n");
 
     check("Stack canary intact (used < 16 KiB)", stack_used > 0U && stack_used < 16384U);

@@ -38,7 +38,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     for (const auto version : {iris::uvc::uvc_version::v1_1, iris::uvc::uvc_version::v1_5})
     {
         iris::fuzz::round_trip(
-            wire, [version](std::span<const uint8_t> in) noexcept
+            wire,
+            [version](std::span<const uint8_t> in) noexcept
             { return iris::uvc::probe_commit_controls::decode(in, version); },
             [](const iris::uvc::probe_commit_controls& value, std::span<uint8_t> out) noexcept
             { return value.encode(out); });

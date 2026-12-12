@@ -773,9 +773,9 @@ TEST(ChipIdeaDevice, NonIsoMultZeroAndDelayedFlushSingleWrite)
     ASSERT_EQ(driver.init(), error::ok);
 
     // UG585 Table 15-4: Bulk & Interrupt dQH Mult (bits 31:30) must be 00; ISO uses 1..3.
-    ASSERT_EQ(driver.open_endpoint(
-                  {usb::endpoint_address{0x81U}, usb::transfer_type::bulk, 512U, 1U}),
-              error::ok);
+    ASSERT_EQ(
+        driver.open_endpoint({usb::endpoint_address{0x81U}, usb::transfer_type::bulk, 512U, 1U}),
+        error::ok);
     ASSERT_EQ(driver.open_endpoint(
                   {usb::endpoint_address{0x82U}, usb::transfer_type::interrupt, 64U, 1U}),
               error::ok);
