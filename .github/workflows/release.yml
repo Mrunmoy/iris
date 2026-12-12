@@ -4,12 +4,17 @@
 name: Release
 
 on:
-  push:
-    branches: [ main ]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v0.2.0). Leave empty to auto-bump patch version."
+        description: "Release tag (e.g. v0.2.0). Leave empty to resolve from CMakeLists.txt / auto-bump patch."
+        required: false
+        default: ""
+      commit_sha:
+        description: "Exact 40-char commit SHA on main to release (defaults to origin/main HEAD; must have passed main-push CI)."
         required: false
         default: ""
       prerelease:
@@ -21,6 +26,7 @@ on:
 permissions:
   contents: write
   pull-requests: read
+  actions: read
   id-token: write
   attestations: write
 
@@ -30,32 +36,28 @@ concurrency:
 
 jobs:
   check-trigger:
-    name: Verify Release Trigger
+    name: Verify Release Eligibility
     runs-on: ubuntu-24.04
     outputs:
-      should_release: ${{ steps.check.outputs.should_release }}
+      should_release: ${{ steps.gate.outputs.should_release }}
+      target_sha: ${{ steps.gate.outputs.target_sha }}
     steps:
-      - name: Check whether push came from a merged PR or manual dispatch
-        id: check
+      - name: Checkout main for git tag and ancestry checks
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Evaluate exact-revision CI and PR eligibility
+        id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_COMMIT_SHA: ${{ github.event.inputs.commit_sha }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "should_release=true" >> "${GITHUB_OUTPUT}"
-            echo "Triggered manually via workflow_dispatch."
-            exit 0
-          fi
-          MERGED_PRS="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-            --jq '[.[] | select(.merged_at != null)] | length')"
-          echo "Associated merged PR count for ${GITHUB_SHA}: ${MERGED_PRS}"
-          if [[ "${MERGED_PRS}" -ge 1 ]]; then
-            echo "should_release=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "should_release=false" >> "${GITHUB_OUTPUT}"
-            echo "Skipping automatic release for non-PR direct push to main."
-          fi
+          git fetch origin --tags
+          python3 tools/release_gate.py
 
   release:
     name: Build Artifacts & Publish Release
@@ -64,47 +66,63 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout merged main
+      - name: Checkout exact qualified commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.check-trigger.outputs.target_sha }}
           fetch-depth: 0
+
+      - name: Verify exact checked-out commit SHA
+        env:
+          TARGET_SHA: ${{ needs.check-trigger.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [[ "${ACTUAL_SHA}" != "${TARGET_SHA}" ]]; then
+            echo "Checkout SHA mismatch: got ${ACTUAL_SHA}, expected ${TARGET_SHA}" >&2
+            exit 1
+          fi
+          echo "Verified exact qualified commit: ${ACTUAL_SHA}"
 
       - name: Install build toolchains
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
 
-      - name: Determine release version
+      - name: Determine release version & guard against duplicate release
         id: version
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          TARGET_SHA: ${{ needs.check-trigger.outputs.target_sha }}
         run: |
           set -euo pipefail
-          CMAKE_VER="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1 || true)"
-          if [[ -n "${INPUT_VERSION}" ]]; then
-            TAG="${INPUT_VERSION}"
-            [[ "${TAG}" == v* ]] || TAG="v${TAG}"
-            if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-              echo "Invalid version tag: ${TAG} (expected SemVer like v0.2.0)" >&2
-              exit 1
-            fi
-            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-              echo "Tag ${TAG} already exists!" >&2
-              exit 1
-            fi
-          elif [[ -n "${CMAKE_VER}" ]] && ! git rev-parse -q --verify "refs/tags/v${CMAKE_VER}" >/dev/null; then
-            TAG="v${CMAKE_VER}"
-          else
-            LATEST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
-            if [[ -z "${LATEST}" ]]; then
-              TAG="v0.1.0"
-            else
-              BASE="${LATEST#v}"
-              IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE%%[-+]*}"
-              TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
-            fi
+          git fetch origin --tags
+          if [[ -n "$(git tag --points-at "${TARGET_SHA}" --list 'v[0-9]*.[0-9]*.[0-9]*')" ]]; then
+            echo "Commit ${TARGET_SHA} is already tagged with a release; refusing duplicate publication." >&2
+            exit 1
+          fi
+          TAG="$(python3 - <<'PY'
+          import os, subprocess, sys
+          sys.path.insert(0, "tools")
+          import release_gate as rg
+          tags = subprocess.check_output(["git", "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"], text=True).splitlines()
+          cmake_text = open("CMakeLists.txt", encoding="utf-8").read()
+          ok, tag, err = rg.resolve_release_tag(
+              input_version=os.environ.get("INPUT_VERSION", ""),
+              cmake_lists_text=cmake_text,
+              existing_tags=tags,
+          )
+          if not ok:
+              print(f"Error: {err}", file=sys.stderr)
+              sys.exit(1)
+          print(tag)
+          PY
+          )"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; refusing duplicate publication." >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release tag: ${TAG} (CMakeLists.txt VERSION=${CMAKE_VER:-unset})"
+          echo "Resolved release tag: ${TAG} for exact commit ${TARGET_SHA}"
 
       - name: Build Linux x86_64 libraries and iris_usblab_server (MinSizeRel)
         run: |
@@ -173,6 +191,7 @@ jobs:
       - name: Package release artifacts
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ needs.check-trigger.outputs.target_sha }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -225,7 +244,7 @@ jobs:
           python3 - <<'PY'
           import datetime, hashlib, json, os, subprocess
           tag = os.environ["TAG"]
-          sha = os.environ["GITHUB_SHA"]
+          sha = os.environ["TARGET_SHA"]
           ref = os.environ["GITHUB_REF"]
           run_id = os.environ["GITHUB_RUN_ID"]
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -278,6 +297,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ needs.check-trigger.outputs.target_sha }}
           PRERELEASE: ${{ github.event.inputs.prerelease == 'true' && 'true' || 'false' }}
         run: |
           set -euo pipefail
@@ -298,7 +318,7 @@ jobs:
             echo ""
             gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
               -f tag_name="${TAG}" \
-              -f target_commitish="main" \
+              -f target_commitish="${TARGET_SHA}" \
               --jq '.body' || true
           } > "${NOTES_FILE}"
 
@@ -308,7 +328,7 @@ jobs:
           fi
 
           gh release create "${TAG}" dist/* \
-            --target main \
+            --target "${TARGET_SHA}" \
             --title "Iris ${TAG}" \
             --notes-file "${NOTES_FILE}" \
             "${EXTRA_ARGS[@]}"
