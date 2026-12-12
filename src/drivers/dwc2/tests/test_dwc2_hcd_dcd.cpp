@@ -797,7 +797,7 @@ TEST_F(host_test, error_reports_partial_dma_length)
 }
 
 // ── Slave/FIFO mode (STM32F407 OTG_FS profile) ───────────────
-class slave_hardware final : public dwc2_mmio
+class slave_hardware : public dwc2_mmio
 {
 public:
     std::array<uint32_t, 1024U> regs{};
@@ -1201,5 +1201,120 @@ TEST(dwc2_slave_device, invalid_config_rejected)
     bad_fifo.rx_fifo_words = 300U;
     bad_fifo.ep0_tx_fifo_words = 32U;
     EXPECT_EQ(dwc2_dcd(hw, bad_fifo).init(), error::invalid_argument);
+}
+
+TEST(dwc2_slave_device, soft_reconnect_sgonak_rxflvl_and_usbrst_recovery)
+{
+    struct strict_goutnak_hardware final : slave_hardware
+    {
+        uint32_t cgonak_writes{0U};
+        bool epdis_pending_rxflvl{false};
+        uint8_t epdis_ep{0U};
+
+        [[nodiscard]] uint32_t read32(uint32_t offset) noexcept override
+        {
+            if (offset == k_grxstsp)
+            {
+                const uint32_t word = slave_hardware::read32(offset);
+                const uint32_t pktsts = (word & k_grxstsp_pktsts_mask) >> k_grxstsp_pktsts_shift;
+                if (pktsts == 1U)
+                {
+                    regs[k_gintsts / 4U] |= k_gintsts_goutnakeff;
+                }
+                if (epdis_pending_rxflvl && rx_status_head == rx_status_tail)
+                {
+                    regs[doepctl(epdis_ep) / 4U] &= ~(k_epctl_epena | k_epctl_epdis);
+                    regs[doepint(epdis_ep) / 4U] |= k_epint_epdisd;
+                    epdis_pending_rxflvl = false;
+                }
+                return word;
+            }
+            return slave_hardware::read32(offset);
+        }
+
+        void write32(uint32_t offset, uint32_t value) noexcept override
+        {
+            if (offset == k_dctl)
+            {
+                if ((value & k_dctl_sgonak) != 0U)
+                {
+                    // Hardware pushes Global OUT NAK Effective (PKTSTS=1) into RxFIFO;
+                    // GOUTNAKEFF only asserts once software pops GRXSTSP.
+                    push_rx_status(0U, 0U, 1U);
+                }
+                if ((value & k_dctl_cgonak) != 0U)
+                {
+                    ++cgonak_writes;
+                    regs[k_gintsts / 4U] &= ~k_gintsts_goutnakeff;
+                }
+                regs[offset / 4U] = value & ~(k_dctl_sgonak | k_dctl_cgonak);
+                return;
+            }
+            if (offset >= doepctl(1U) && offset < doepctl(8U) &&
+                ((offset - doepctl(0U)) & 0x1FU) == 0U && (value & k_epctl_epdis) != 0U)
+            {
+                // Emulate STM32F407 OTG_FS: EPENA stays set until unread RXFLVL status is drained.
+                const uint8_t ep = static_cast<uint8_t>((offset - doepctl(0U)) / 0x20U);
+                regs[offset / 4U] = value;
+                if (rx_status_head < rx_status_tail)
+                {
+                    epdis_pending_rxflvl = true;
+                    epdis_ep = ep;
+                }
+                else
+                {
+                    regs[offset / 4U] &= ~(k_epctl_epena | k_epctl_epdis);
+                    regs[doepint(ep) / 4U] |= k_epint_epdisd;
+                }
+                return;
+            }
+            slave_hardware::write32(offset, value);
+        }
+    };
+
+    strict_goutnak_hardware hw{};
+    dwc2_dcd controller{hw, stm32f407_config()};
+    ASSERT_EQ(controller.init(), error::ok);
+    ASSERT_EQ(controller.connect(), error::ok);
+
+    const pal::dcd_endpoint_config ep1_out{usb::endpoint_address{0x01U}, usb::transfer_type::bulk,
+                                           64U, 1U};
+    ASSERT_EQ(controller.open_endpoint(ep1_out), error::ok);
+
+    // Arm Bulk OUT EP1 (DOEPCTL1.EPENA=1), then close_endpoint() with a pending RXFLVL entry.
+    std::array<uint8_t, 64U> rx_buf{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x01U}, rx_buf), error::ok);
+    EXPECT_NE(hw.read32(doepctl(1U)) & k_epctl_epena, 0U);
+
+    // Push a stale OUT-complete entry so EPENA cannot clear until stop() drains RXFLVL.
+    hw.push_rx_status(1U, 0U, k_grxstsp_pktsts_out_comp);
+    ASSERT_EQ(controller.close_endpoint(usb::endpoint_address{0x01U}), error::ok);
+    EXPECT_EQ(hw.read32(doepctl(1U)) & k_epctl_epena, 0U);
+    EXPECT_EQ(hw.read32(k_gintsts) & k_gintsts_goutnakeff, 0U);
+    EXPECT_GE(hw.cgonak_writes, 1U);
+
+    pal::dcd_event event{};
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.type, pal::dcd_event_type::transfer_complete);
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+
+    // Re-open Bulk OUT EP1, arm it, perform soft disconnect -> reconnect -> USBRST with
+    // GOUTNAKEFF set, then verify close_endpoint() + re-open succeeds (no EP0 stall on SET_CONFIG).
+    ASSERT_EQ(controller.open_endpoint(ep1_out), error::ok);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x01U}, rx_buf), error::ok);
+    ASSERT_EQ(controller.disconnect(), error::ok);
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+    ASSERT_EQ(controller.connect(), error::ok);
+
+    const uint32_t cgonak_before_reset = hw.cgonak_writes;
+    hw.regs[k_gintsts / 4U] |= k_gintsts_usbrst | k_gintsts_goutnakeff;
+    controller.handle_irq();
+    EXPECT_GT(hw.cgonak_writes, cgonak_before_reset);
+    EXPECT_EQ(hw.read32(k_gintsts) & k_gintsts_goutnakeff, 0U);
+    EXPECT_NE(hw.read32(doepctl(1U)) & k_epctl_snak, 0U);
+
+    ASSERT_EQ(controller.close_endpoint(usb::endpoint_address{0x01U}), error::ok);
+    ASSERT_EQ(controller.open_endpoint(ep1_out), error::ok);
 }
 } // namespace

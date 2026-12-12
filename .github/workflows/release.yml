@@ -21,6 +21,8 @@ on:
 permissions:
   contents: write
   pull-requests: read
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-main
@@ -77,6 +79,7 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
+          CMAKE_VER="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1 || true)"
           if [[ -n "${INPUT_VERSION}" ]]; then
             TAG="${INPUT_VERSION}"
             [[ "${TAG}" == v* ]] || TAG="v${TAG}"
@@ -88,6 +91,8 @@ jobs:
               echo "Tag ${TAG} already exists!" >&2
               exit 1
             fi
+          elif [[ -n "${CMAKE_VER}" ]] && ! git rev-parse -q --verify "refs/tags/v${CMAKE_VER}" >/dev/null; then
+            TAG="v${CMAKE_VER}"
           else
             LATEST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
             if [[ -z "${LATEST}" ]]; then
@@ -99,7 +104,7 @@ jobs:
             fi
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release tag: ${TAG}"
+          echo "Resolved release tag: ${TAG} (CMakeLists.txt VERSION=${CMAKE_VER:-unset})"
 
       - name: Build Linux x86_64 libraries and iris_usblab_server (MinSizeRel)
         run: |
@@ -217,8 +222,50 @@ jobs:
           rm -rf "dist/${PKG_BM}"
 
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, subprocess
+          tag = os.environ["TAG"]
+          sha = os.environ["GITHUB_SHA"]
+          ref = os.environ["GITHUB_REF"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          gcc_ver = subprocess.check_output(["g++", "--version"], text=True).splitlines()[0]
+          arm_ver = subprocess.check_output(["arm-none-eabi-g++", "--version"], text=True).splitlines()[0]
+          cmake_ver = subprocess.check_output(["cmake", "--version"], text=True).splitlines()[0]
+          artifacts = []
+          for name in sorted(os.listdir("dist")):
+              if not name.endswith(".tar.gz"):
+                  continue
+              p = os.path.join("dist", name)
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              artifacts.append({"filename": name, "size_bytes": os.path.getsize(p), "sha256": h})
+          prov = {
+              "schema_version": 1,
+              "project": "iris",
+              "release_tag": tag,
+              "git_sha": sha,
+              "git_ref": ref,
+              "workflow_run_url": f"{server}/{repo}/actions/runs/{run_id}",
+              "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "toolchains": {"host_cxx": gcc_ver, "arm_cxx": arm_ver, "cmake": cmake_ver},
+              "artifacts": artifacts,
+          }
+          with open("dist/provenance.json", "w", encoding="utf-8") as f:
+              json.dump(prov, f, indent=2)
+              f.write("\n")
+          PY
           ls -lh dist/
           cat dist/SHA256SUMS.txt
+          cat dist/provenance.json
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/provenance.json
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -243,6 +290,7 @@ jobs:
             echo "- \`iris-${TAG}-arm-cortex-a9.tar.gz\` — ARM Cortex-A9 static libraries (\`-Os\`, verified zero-alloc) and public headers"
             echo "- \`iris-${TAG}-arm-baremetal-images.tar.gz\` — Bare-metal ARMv7-A images (\`kernel7.img\` / \`iris_raspi2b.elf\` for DWC2, \`iris_zynq.elf\` for ChipIdea EHCI)"
             echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            echo "- \`provenance.json\` — Machine-readable build provenance manifest (accompanied by GitHub Artifact Attestations)"
             echo ""
             echo "## Static Footprint (ARM Cortex-M4F)"
             echo ""

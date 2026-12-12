@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/C%2B%2B-20-blue" alt="C++20">
   <img src="https://img.shields.io/badge/platforms-ARM%20Cortex--M4F%20%7C%20ARM%20Cortex--A9%20%7C%20Linux-informational" alt="Platforms">
   <img src="https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen" alt="Zero Heap Alloc">
-  <img src="https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-99.6%20KiB-informational" alt="ARM Cortex-M4F Flash">
+  <img src="https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-101.6%20KiB-informational" alt="ARM Cortex-M4F Flash">
   <img src="https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen" alt="Sanitizers">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
@@ -20,7 +20,7 @@ Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack design
 - **Zero dynamic allocation:** No heap usage anywhere in `iris` protocol libraries, verified automatically in CI for x86_64, ARM Cortex-M4F, and ARM Cortex-A9 via ELF symbol-table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror` across GCC, Clang, and `arm-none-eabi-g++`.
 - **Zero hidden globals & SOLID architecture:** Caller-owned static containers and state machines (`0 B` library `.data + .bss`), dependency-injected PAL interfaces (`device_controller`, `host_controller`, `monotonic_clock`, `critical_section`, `logger`), and explicit `[[nodiscard]]` error propagation (zero silenced `(void)` casts).
-- **Specification-Driven TDD, Conformance, Fuzzing & Hardware-Free Silicon/Kernel Validation:** **1,131** automated unit, end-to-end `sim_bus` Host ↔ Device integration, register-level hardware driver DMA emulation, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan; 8 Clang libFuzzer targets with parser-library coverage instrumentation; **5** bare-metal ARMv7-A QEMU silicon tests (`raspi2b` Synopsys DWC2 + `xilinx-zynq-a9` ChipIdea EHCI against QEMU USB peripherals); and **8** unprivileged Linux 6.6.68 kernel `vhci-hcd` USB/IP interop tests inside QEMU/KVM.
+- **Specification-Driven TDD, Conformance, Fuzzing & Hardware/Silicon Validation:** **1,146** automated unit, end-to-end `sim_bus` Host ↔ Device integration, register-level hardware driver DMA & Slave/FIFO emulation, POSIX TCP USB/IP loopback, specification conformance (`tests/conformance/`), benchmark smoke, and structure-aware fuzz tests running under Debug + ASan/UBSan; 8 Clang libFuzzer targets with parser-library coverage instrumentation; **5** bare-metal ARMv7-A QEMU silicon tests (`raspi2b` Synopsys DWC2 + `xilinx-zynq-a9` ChipIdea EHCI against QEMU USB peripherals); **8** unprivileged Linux 6.6.68 kernel `vhci-hcd` USB/IP interop tests inside QEMU/KVM; and physical embedded silicon qualification on STM32F407 (`OTG_FS` DWC2) and ZedBoard (`XC7Z020` ChipIdea non-bus controller/cache qualification).
 
 ## Device & Host Capability Matrix
 
@@ -30,21 +30,21 @@ Native modern C++20 embedded USB 2.0 host, device, and OTG protocol stack design
 | **Keyboards, Mice & Generic HID** | **Yes** (`hid_device`, Boot + Report) | **Yes** (`hid_host`) | Boot Keyboard + LEDs, Boot Mouse, full HID Report Parser, HUT 1.7 constants (verified vs Linux `usbhid` and QEMU `usb-kbd`/`usb-mouse`) |
 | **USB Flash Drives / Mass Storage** | **Yes** (`bot_device`, `uasp_device`) | **Yes** (`msc_host`) | 13-case BOT, all 6 UASP IUs + 4-pipe 8-tag engine, SCSI SBC/VPD/LBA64/UNMAP (verified vs Linux `usb-storage`/`mkfs.vfat` and QEMU `usb-storage`) |
 | **USB Ethernet Adapters** | **Yes** (`ecm`, `ncm`, `eem`, `rndis`) | **Yes** (`ecm_host`, `ncm_host`, `rndis_host`) | IEEE 802.3 framing, NTB16/NTB32, RNDIS OID/PACKET_MSG, `bridge::network_interface` (verified vs Linux `cdc_ether`/`cdc_ncm`/`rndis_host` and QEMU `usb-net`) |
-| **USB Serial / Virtual COM** | **Yes** (`acm_device`) | **Yes** (`acm_host`) | Line coding, DTR/RTS, break, `SERIAL_STATE` notifications (verified vs Linux `cdc_acm` `/dev/ttyACM0`) |
+| **USB Serial / Virtual COM** | **Yes** (`acm_device`) | **Yes** (`acm_host`) | Line coding, DTR/RTS, break, `SERIAL_STATE` notifications (verified vs Linux `cdc_acm` `/dev/ttyACM*`, including 8-hour physical STM32F407 endurance) |
 | **USB Audio (Mic & Speaker)** | **Yes** (`uac_device`, UAC 1.0/2.0, MIDI 1.0) | **Yes** (`uac_host`) | Full-duplex Speaker OUT + Mic IN isochronous PCM streaming, Mute/Volume/Clock controls |
 | **USB Cameras (UVC)** | **Yes** (`uvc_device`, UVC 1.1/1.5) | **Yes** (`uvc_host`) | Probe/Commit negotiation, frame packetizer (FID/EOF/PTS/SCR) ↔ isochronous frame reassembler |
 | **Firmware Upgrade (DFU 1.1)** | **Yes** (`dfu_device`) | — | All 11 states & 7 requests, power-loss-safe validity tracking (verified with `dfu-util 0.11` download/upload) |
-| **USB Hardware Controllers** | **ChipIdea CI13xxx**, **Synopsys DWC2** | **ChipIdea EHCI**, **Synopsys DWC2** | Full `pal::device_controller` & `pal::host_controller` drivers verified against real QEMU DWC2 (`0x3F980000`) & ChipIdea EHCI (`0xE0002000`) silicon models |
+| **USB Hardware Controllers** | **ChipIdea CI13xxx**, **Synopsys DWC2** (DMA & Slave/FIFO) | **ChipIdea EHCI**, **Synopsys DWC2** | Full `pal::device_controller` & `pal::host_controller` drivers verified against QEMU silicon models and physical STM32F407 (`OTG_FS`) / ZedBoard (`XC7Z020` non-bus) silicon |
 | **USB Wi-Fi Dongles** | Out of scope | Out of scope | No standard USB-IF Wi-Fi class; requires vendor protocols, 802.11 MAC/supplicant, and firmware blobs |
 
 ## Performance & Footprint Snapshot
 
-Full per-archive ARM tables, caller-owned bounds, and benchmark methodology live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)**, **[docs/MEMORY_BUDGET.md](docs/MEMORY_BUDGET.md)**, and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**.
+Full per-archive ARM tables, caller-owned bounds, physical silicon observations, and benchmark methodology live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)**, **[docs/PHYSICAL_QUALIFICATION_REPORT.md](docs/PHYSICAL_QUALIFICATION_REPORT.md)**, **[docs/MEMORY_BUDGET.md](docs/MEMORY_BUDGET.md)**, and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**.
 
 | Metric | Measured Result | Notes |
 | :--- | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, all 15 libraries) | **102,021 B (99.6 KiB)** | Full Device + Host + ChipIdea/DWC2 + UASP + all classes |
-| **ARM Cortex-A9 Flash** (`-Os`, all 15 libraries) | **159,663 B (155.9 KiB)** | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, all 15 libraries) | **104,033 B (101.6 KiB)** | Full Device + Host + ChipIdea/DWC2 (DMA & Slave/FIFO) + UASP + all classes |
+| **ARM Cortex-A9 Flash** (`-Os`, all 15 libraries) | **162,685 B (158.9 KiB)** | Measured via `arm-none-eabi-size` |
 | **Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Verified on x86_64, Cortex-M4F, Cortex-A9 |
 | **Dynamic Alloc / Exceptions / RTTI** | **0 symbols** | Verified across all 15 static archives |
 | **SETUP Packet Decode** (`-O3`, x86_64) | **2.88 ns/op** | ~347 M ops/s |
@@ -87,7 +87,7 @@ set(IRIS_BUILD_USBLAB OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     iris
     GIT_REPOSITORY https://github.com/Mrunmoy/iris.git
-    GIT_TAG v0.1.4
+    GIT_TAG v0.2.0
 )
 FetchContent_MakeAvailable(iris)
 
@@ -219,13 +219,13 @@ Iris is verified across **seven independent layers** — from unit tests, Clang 
 
 | Verification Layer | What Runs & What It Proves | Result | Command |
 | :--- | :--- | :---: | :--- |
-| **1. Unit & `sim_bus` Integration** | All 15 libraries under GCC/Clang Debug and **ASan + UBSan**, including Host ↔ Device end-to-end tests (MSC, CDC, RNDIS, HID, UAC duplex PCM, UVC camera streaming) and register-level DMA & Slave/FIFO emulation for DWC2 & ChipIdea | **1,145 / 1,145** | `./tools/build.sh debug` & `sanitizers` |
+| **1. Unit & `sim_bus` Integration** | All 15 libraries under GCC/Clang Debug and **ASan + UBSan**, including Host ↔ Device end-to-end tests (MSC, CDC, RNDIS, HID, UAC duplex PCM, UVC camera streaming) and register-level DMA & Slave/FIFO emulation for DWC2 & ChipIdea | **1,146 / 1,146** | `./tools/build.sh debug` & `sanitizers` |
 | **2. Specification Conformance** | Requirement-mapped conformance tests (`tests/conformance/`) covering USB 2.0 Ch. 5/8/9/10/11, OTG 2.0 timers, BOT 13-case matrix, UASP 6 IUs, CDC, RNDIS, HID, DFU 11-state FSM, UAC, UVC, Composite IAD, USB/IP | **68 / 68** | `ctest --preset host-sanitizers -L conformance` |
 | **3. Coverage-Guided Fuzzing** | 8 Clang libFuzzer targets (`-fsanitize=fuzzer-no-link,address,undefined`) hammering every untrusted wire parser (SETUP, descriptors, BOT CBW, NCM NTB, RNDIS, HID Report Descriptor, UAC/UVC, USB/IP) | **8 / 8** (400k runs) | `./tools/build.sh fuzz` |
 | **4. Bare-Metal ARM Silicon (`qemu-system-arm`)** | Real freestanding ARMv7-A binaries linking `dwc2_hcd` and `chipidea_hcd`, driving QEMU's Synopsys DWC2 (`raspi2b` @ `0x3F980000`) & ChipIdea EHCI (`xilinx-zynq-a9` @ `0xE0002000`) MMIO + DMA against QEMU's independent `usb-hub`, `usb-storage`, `usb-kbd`, `usb-mouse`, and `usb-net` peripherals (including verifying `WRITE(10)` bytes in host `disk.img`) | **5 / 5** | `./tools/build.sh qemu-arm` |
 | **5. Real Linux 6.6.68 Kernel Interop (QEMU/KVM)** | Disposable unprivileged Linux 6.6.68 VM attaching [`iris_usblab_server`](usblab/usblab_server.cpp) over TCP USB/IP (`vhci-hcd`): `msc` (`usb-storage` + `mkfs.vfat`/mount/cache-drop/readback), `acm` (`cdc_acm` `/dev/ttyACM0`), `ecm` (`cdc_ether`), `ncm` (`cdc_ncm`), `rndis` (`rndis_host`), `hid` (`usbhid`), `composite` (simultaneous `cdc_acm` + `usbhid` via IAD), and `dfu` (`dfu-util 0.11` download + upload MD5 match); also verified under ASan + UBSan | **8 / 8** | `./tools/build.sh qemu-linux` |
 | **6. Static Embedded Gates (CI)** | ELF symbol inspection (`tools/check_no_alloc.py`), static RAM/Flash footprint (`tools/report_footprint.py`), `clang-format --Werror`, zero relative `#include ".."`, zero `(void)` casts across x86_64, ARM Cortex-M4F (`104,033 B`), and ARM Cortex-A9 (`162,685 B`) | **0 alloc / 0 B RAM** | `./tools/build.sh release` & `arm` |
-| **7. Physical Silicon Qualification** | **STM32F407 (`FK407M2-ZGT6`, DWC2 `OTG_FS`)**: all 11 USB profiles enumerated on real Ubuntu Linux xHCI, bare-metal + finite FreeRTOS / ThreadX / Zephyr CDC ACM qualifications, and an **8-hour (`28,800.8 s`) continuous physical USB endurance campaign** (**9.074 GiB**, 25.33M packets, 15/15 soft-reconnects, 0 errors). **ZedBoard (`XC7Z020`, ChipIdea `USB0` + `TUSB1210`)**: 26/26 non-bus silicon checks, `IAAD`/`AAI` doorbell, and real Cortex-A9 L1 + PL310 L2 cache coherency (`J13` bus kept safely disconnected pending `JP2`/`JP3` check) | **PASS** | [`docs/PHYSICAL_QUALIFICATION_REPORT.md`](docs/PHYSICAL_QUALIFICATION_REPORT.md) |
+| **7. Physical Silicon Qualification** | **STM32F407 (`FK407M2-ZGT6`, DWC2 `OTG_FS`, Device mode)**: 11 USB device profiles enumerated on Linux xHCI (end-to-end physical data/protocol on `cdc_acm`, `msc`, `composite`; driver bind on `hid`/`ecm`/`rndis`/`uac`/`uvc`; descriptor enumeration on `raw`/`ncm`/`dfu`), finite FreeRTOS / ThreadX / Zephyr CDC ACM runs, and an **8-hour (`28,800.8 s`) bare-metal CDC ACM endurance run** (`9.074 GiB`, `25.33M` pkts, `15/15` soft-reconnects, `0` errors). **ZedBoard (`XC7Z020`, ChipIdea `USB0` + `TUSB1210`, non-bus)**: `26/26` controller/register/doorbell and L1+PL310 L2 cache coherency checks (`J13` disconnected; no physical ZedBoard USB bus traffic) | **Scoped PASS** | [`docs/PHYSICAL_QUALIFICATION_REPORT.md`](docs/PHYSICAL_QUALIFICATION_REPORT.md) |
 
 Detailed test architecture, physical silicon evidence, and requirement mappings live in [`docs/PHYSICAL_QUALIFICATION_REPORT.md`](docs/PHYSICAL_QUALIFICATION_REPORT.md), [`docs/TEST_STRATEGY.md`](docs/TEST_STRATEGY.md), [`docs/COMPLIANCE_REPORT.md`](docs/COMPLIANCE_REPORT.md), and [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md).
 

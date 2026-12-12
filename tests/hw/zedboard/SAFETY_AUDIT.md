@@ -1,15 +1,17 @@
-# ZedBoard (`XC7Z020`) USB0 OTG (`J13`) — PC-Freeze Root-Cause Analysis & Safe Reconnection Checklist
+# ZedBoard (`XC7Z020`) USB0 OTG (`J13`) — Safety Audit & Pre-Connection Checklist
 
 **Hardware:** Digilent ZedBoard (`XC7Z020-CLG484`), PS `USB0 @ 0xE0002000`, TI `TUSB1210` ULPI PHY (`VID=0x0451`, `PID=0x1507`) on `MIO[28:39]`, Micro-AB OTG receptacle `J13`.  
-**Audit Method:** Bare-metal ARMv7-A qualification firmware (`tests/hw/zedboard/`) executed over JTAG (`adapter serial 210248452198`) and UART1 (`115200 8N1`) with `J13` disconnected (`26/26 PASS`).
+**Audit Method:** Bare-metal ARMv7-A non-bus silicon qualification firmware (`tests/hw/zedboard/`) executed over JTAG and UART1 (`115200 8N1`) with `J13` disconnected (`26/26 PASS`). No physical USB bus transfers were executed on `J13`.
 
 ---
 
-## 1. Root-Cause Analysis: Why Connecting `J13` Can Freeze a Development PC
+## 1. Plausible Contributing Hazards (Not Conclusively Established)
 
-1. **`JP2` (VBUS 5V Enable) Shorted -> 5V VBUS Back-Feed Into Host PC Root Hub (Primary Hardware Hazard)**
+> **Important:** The exact root cause of the previous development-PC freeze when connecting `J13` has **not** been conclusively established. The items below document plausible hardware and software hazards identified from the ZedBoard Hardware User's Guide (v2.2), Xilinx UG585, and live register inspection, together with preventive checks prior to any future physical reconnection.
+
+1. **`JP2` (VBUS 5V Enable) Shorted -> 5V VBUS Back-Feed Into Host PC Root Hub (Plausible Hardware Hazard)**
    - On ZedBoard (HW UG v2.2 §4 Table 22), shorting `JP2` connects the ZedBoard's onboard 5V rail to `J13` VBUS (`VBUS` power switch / supply for Host mode).
-   - Plugging a Micro-B cable from a Host PC into `J13` while `JP2` is shorted fights the PC's USB 5V VBUS rail, tripping the PC motherboard's xHCI over-current / power-rail protection or browning out the USB controller / PCH and freezing the PC.
+   - Plugging a Micro-B cable from a Host PC into `J13` while `JP2` is shorted fights the PC's USB 5V VBUS rail, which can trip motherboard xHCI over-current protection or disturb the host USB power rail.
 2. **`JP3` (USB VBUS Bulk Capacitor) Shorted -> >120 µF Inrush Current Spike (Hardware Hazard)**
    - Per USB 2.0 §7.2.4.1, a USB device must present **≤ 10 µF** on VBUS (`JP3` OPEN selects `4.7 µF`).
    - Shorting `JP3` places the Host-mode `>120 µF` bulk capacitor directly across `J13` VBUS, causing a massive inrush current transient on hot-plug that can trip host-hub over-current or droop the PC's 5V USB rail.
