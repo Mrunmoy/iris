@@ -90,6 +90,10 @@ inline constexpr uint32_t k_hcchar_epdir_in = 1U << 15U;
 inline constexpr uint32_t k_hcchar_chena = 1U << 31U;
 
 // ── core, host and device fields ──────────────────────────────
+/// @brief GRXSTSR byte offset (receive status debug read).
+inline constexpr uint32_t k_grxstsr = 0x01CU;
+/// @brief GRXSTSP byte offset (receive status read and pop).
+inline constexpr uint32_t k_grxstsp = 0x020U;
 /// @brief GRXFSIZ byte offset.
 inline constexpr uint32_t k_grxfsiz = 0x024U;
 /// @brief GNPTXFSIZ byte offset.
@@ -106,10 +110,18 @@ inline constexpr uint32_t k_doepmsk = 0x814U;
 inline constexpr uint32_t k_daint = 0x818U;
 /// @brief DAINTMSK byte offset.
 inline constexpr uint32_t k_daintmsk = 0x81CU;
+/// @brief DIEPEMPMSK byte offset (IN endpoint TxFIFO empty interrupt mask).
+inline constexpr uint32_t k_diepempmsk = 0x834U;
 /// @brief GAHBCFG_GINTMSK register field.
 inline constexpr uint32_t k_gahbcfg_gintmsk = 0x1U;
 /// @brief GAHBCFG_DMAEN register field.
 inline constexpr uint32_t k_gahbcfg_dmaen = 0x20U;
+/// @brief GUSBCFG_PHYSEL register field (embedded FS PHY select).
+inline constexpr uint32_t k_gusbcfg_physel = 0x40U;
+/// @brief GUSBCFG_TRDT_SHIFT register field (USB turnaround time).
+inline constexpr uint32_t k_gusbcfg_trdt_shift = 10U;
+/// @brief GUSBCFG_TRDT_MASK register field.
+inline constexpr uint32_t k_gusbcfg_trdt_mask = 0x3C00U;
 /// @brief GUSBCFG_FHMOD register field.
 inline constexpr uint32_t k_gusbcfg_fhmod = 0x20000000U;
 /// @brief GUSBCFG_FDMOD register field.
@@ -122,6 +134,14 @@ inline constexpr uint32_t k_grstctl_ahbidl = 0x80000000U;
 inline constexpr uint32_t k_grstctl_rxfflsh = 0x10U;
 /// @brief GRSTCTL_TXFFLSH register field.
 inline constexpr uint32_t k_grstctl_txfflsh = 0x20U;
+/// @brief GRSTCTL_TXFNUM_SHIFT register field.
+inline constexpr uint32_t k_grstctl_txfnum_shift = 6U;
+/// @brief GRSTCTL_TXFNUM value to flush all TxFIFOs.
+inline constexpr uint8_t k_grstctl_txfnum_all = 0x10U;
+/// @brief GINTSTS_RXFLVL register field (RxFIFO non-empty).
+inline constexpr uint32_t k_gintsts_rxflvl = 0x10U;
+/// @brief GINTSTS_GOUTNAKEFF register field (global OUT NAK effective).
+inline constexpr uint32_t k_gintsts_goutnakeff = 0x80U;
 /// @brief GINTSTS_USBSUSP register field.
 inline constexpr uint32_t k_gintsts_usbsusp = 0x800U;
 /// @brief GINTSTS_USBRST register field.
@@ -204,6 +224,10 @@ inline constexpr uint32_t k_dctl_rwusig = 0x1U;
 inline constexpr uint32_t k_dctl_tctl_shift = 0x4U;
 /// @brief DCTL_TCTL_MASK register field.
 inline constexpr uint32_t k_dctl_tctl_mask = 0x70U;
+/// @brief DCTL_SGONAK register field (set global OUT NAK).
+inline constexpr uint32_t k_dctl_sgonak = 0x200U;
+/// @brief DCTL_CGONAK register field (clear global OUT NAK).
+inline constexpr uint32_t k_dctl_cgonak = 0x400U;
 /// @brief DSTS_ENUMSPD_SHIFT register field.
 inline constexpr uint32_t k_dsts_enumspd_shift = 0x1U;
 /// @brief DSTS_ENUMSPD_MASK register field.
@@ -236,6 +260,28 @@ inline constexpr uint32_t k_epint_epdisd = 0x2U;
 inline constexpr uint32_t k_epint_ahberr = 0x4U;
 /// @brief EPINT_STUP register field.
 inline constexpr uint32_t k_epint_stup = 0x8U;
+/// @brief EPINT_TXFE register field (IN endpoint TxFIFO empty, masked by DIEPEMPMSK).
+inline constexpr uint32_t k_epint_txfe = 0x80U;
+/// @brief DTXFSTS_INEPTFSAV_MASK register field (available 32-bit words in TxFIFO).
+inline constexpr uint32_t k_dtxfsts_ineptfsav_mask = 0xFFFFU;
+/// @brief GRXSTSP_EPNUM_MASK register field.
+inline constexpr uint32_t k_grxstsp_epnum_mask = 0xFU;
+/// @brief GRXSTSP_BCNT_SHIFT register field.
+inline constexpr uint32_t k_grxstsp_bcnt_shift = 4U;
+/// @brief GRXSTSP_BCNT_MASK register field.
+inline constexpr uint32_t k_grxstsp_bcnt_mask = 0x7FF0U;
+/// @brief GRXSTSP_PKTSTS_SHIFT register field.
+inline constexpr uint32_t k_grxstsp_pktsts_shift = 17U;
+/// @brief GRXSTSP_PKTSTS_MASK register field.
+inline constexpr uint32_t k_grxstsp_pktsts_mask = 0x1E0000U;
+/// @brief GRXSTSP PKTSTS value: OUT data packet received.
+inline constexpr uint32_t k_grxstsp_pktsts_out_data = 2U;
+/// @brief GRXSTSP PKTSTS value: OUT transfer completed.
+inline constexpr uint32_t k_grxstsp_pktsts_out_comp = 3U;
+/// @brief GRXSTSP PKTSTS value: SETUP transaction completed.
+inline constexpr uint32_t k_grxstsp_pktsts_setup_comp = 4U;
+/// @brief GRXSTSP PKTSTS value: SETUP data packet received.
+inline constexpr uint32_t k_grxstsp_pktsts_setup_data = 6U;
 /// @brief TSIZ_PKTCNT_SHIFT register field.
 inline constexpr uint32_t k_tsiz_pktcnt_shift = 0x13U;
 /// @brief TSIZ_XFRSIZ_MASK register field.
@@ -267,6 +313,11 @@ inline constexpr uint32_t k_doeptsiz_stupcnt_shift = 0x1DU;
 {
     return 0x914U + static_cast<uint32_t>(index) * 0x20U;
 }
+/// @brief DTXFSTS byte offset for a zero-based IN endpoint index.
+[[nodiscard]] constexpr uint32_t dtxfsts(uint8_t index) noexcept
+{
+    return 0x918U + static_cast<uint32_t>(index) * 0x20U;
+}
 /// @brief DOEPINT byte offset for a zero-based channel/endpoint index.
 [[nodiscard]] constexpr uint32_t doepint(uint8_t index) noexcept
 {
@@ -286,6 +337,11 @@ inline constexpr uint32_t k_doeptsiz_stupcnt_shift = 0x1DU;
 [[nodiscard]] constexpr uint32_t dieptxf(uint8_t index) noexcept
 {
     return 0x104U + static_cast<uint32_t>(index) * 4U;
+}
+/// @brief DFIFO byte offset for a zero-based endpoint index.
+[[nodiscard]] constexpr uint32_t dfifo(uint8_t index) noexcept
+{
+    return 0x1000U + static_cast<uint32_t>(index) * 0x1000U;
 }
 
 /// @brief HCCHAR_MPS_MASK register field.

@@ -42,6 +42,12 @@ EOF
 }
 
 resolve_next_version() {
+    local cmake_ver
+    cmake_ver="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1 || true)"
+    if [[ -n "${cmake_ver}" ]] && ! git rev-parse -q --verify "refs/tags/v${cmake_ver}" >/dev/null; then
+        echo "v${cmake_ver}"
+        return
+    fi
     local latest
     latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
     if [[ -z "${latest}" ]]; then

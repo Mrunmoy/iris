@@ -1,0 +1,29 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+ *
+ * Devicetree overlay adapting black_f407zg_pro (STM32F407ZGT6) to FK407M2-ZGT6:
+ * - USART1 on PA9 (TX) / PA10 (RX) @ 115200 bps as zephyr,console
+ * - Disable Zephyr's usbotg_fs node so Iris dwc2_dcd exclusively owns OTG_FS @ 0x50000000.
+ */
+
+/ {
+	chosen {
+		zephyr,console = &usart1;
+		zephyr,shell-uart = &usart1;
+	};
+};
+
+&usart1 {
+	pinctrl-0 = <&usart1_tx_pa9 &usart1_rx_pa10>;
+	pinctrl-names = "default";
+	current-speed = <115200>;
+	status = "okay";
+};
+
+&usart2 {
+	status = "disabled";
+};
+
+/* Leave usbotg_fs enabled in DTS so Zephyr auto-sizes NUM_IRQS >= 68 for IRQ_CONNECT(67, ...);
+ * CONFIG_USB_DEVICE_STACK=n in prj.conf ensures Zephyr never compiles/inits its own UDC driver. */
