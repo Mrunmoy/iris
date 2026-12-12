@@ -795,4 +795,411 @@ TEST_F(host_test, error_reports_partial_dma_length)
     EXPECT_EQ(buffer[6U], 0x9AU);
     EXPECT_EQ(buffer[7U], 0U);
 }
+
+// ── Slave/FIFO mode (STM32F407 OTG_FS profile) ───────────────
+class slave_hardware final : public dwc2_mmio
+{
+public:
+    std::array<uint32_t, 1024U> regs{};
+    std::array<uint32_t, 64U> rx_status_q{};
+    size_t rx_status_head{0U};
+    size_t rx_status_tail{0U};
+    std::array<uint32_t, 512U> rx_fifo{};
+    size_t rx_fifo_head{0U};
+    size_t rx_fifo_tail{0U};
+    std::array<std::array<uint32_t, 256U>, 8U> tx_fifo{};
+    std::array<size_t, 8U> tx_fifo_words{};
+    std::array<uint32_t, 8U> tx_space_override{};
+    bool use_tx_space_override{false};
+    uint32_t elapsed_us{0U};
+
+    [[nodiscard]] uint32_t read32(uint32_t offset) noexcept override
+    {
+        if (offset == k_grstctl)
+        {
+            return k_grstctl_ahbidl;
+        }
+        if (offset == k_gintsts)
+        {
+            uint32_t value = regs[offset / 4U];
+            if (rx_status_head != rx_status_tail)
+            {
+                value |= k_gintsts_rxflvl;
+            }
+            const uint32_t endpoints = read32(k_daint);
+            if ((endpoints & 0xFFFFU) != 0U)
+            {
+                value |= k_gintsts_iepint;
+            }
+            if ((endpoints & 0xFFFF0000U) != 0U)
+            {
+                value |= k_gintsts_oepint;
+            }
+            return value;
+        }
+        if (offset == k_grxstsp)
+        {
+            if (rx_status_head == rx_status_tail)
+            {
+                return 0U;
+            }
+            return rx_status_q[rx_status_head++];
+        }
+        if (offset >= dfifo(0U) && offset < dfifo(0U) + 0x1000U)
+        {
+            if (rx_fifo_head == rx_fifo_tail)
+            {
+                return 0U;
+            }
+            return rx_fifo[rx_fifo_head++];
+        }
+        if (offset == k_daint)
+        {
+            uint32_t value = 0U;
+            const uint32_t empmsk = regs[k_diepempmsk / 4U];
+            for (uint8_t ep = 0U; ep < 8U; ++ep)
+            {
+                uint32_t in_mask = regs[k_diepmsk / 4U];
+                if ((empmsk & (1U << ep)) != 0U)
+                {
+                    in_mask |= k_epint_txfe;
+                }
+                if ((regs[diepint(ep) / 4U] & in_mask) != 0U)
+                {
+                    value |= 1U << ep;
+                }
+                if ((regs[doepint(ep) / 4U] & regs[k_doepmsk / 4U]) != 0U)
+                {
+                    value |= 1U << (ep + 16U);
+                }
+            }
+            return value & regs[k_daintmsk / 4U];
+        }
+        for (uint8_t ep = 0U; ep < 8U; ++ep)
+        {
+            if (offset == dtxfsts(ep))
+            {
+                if (use_tx_space_override)
+                {
+                    return tx_space_override[ep];
+                }
+                return 64U;
+            }
+        }
+        return regs[offset / 4U];
+    }
+    void write32(uint32_t offset, uint32_t value) noexcept override
+    {
+        if (offset >= dfifo(0U) && offset < dfifo(8U))
+        {
+            const uint8_t ep = static_cast<uint8_t>((offset - dfifo(0U)) / 0x1000U);
+            if (tx_fifo_words[ep] < tx_fifo[ep].size())
+            {
+                tx_fifo[ep][tx_fifo_words[ep]++] = value;
+            }
+            if (use_tx_space_override && tx_space_override[ep] > 0U)
+            {
+                --tx_space_override[ep];
+            }
+            return;
+        }
+        uint32_t& reg = regs[offset / 4U];
+        if (offset == k_gintsts || (offset >= 0x908U && offset < 0xC00U && (offset & 0x1FU) == 8U))
+        {
+            reg &= ~value;
+            return;
+        }
+        reg = value;
+        if (offset >= 0x900U && offset < 0xC00U && (offset & 0x1FU) == 0U &&
+            (value & k_epctl_epdis) != 0U)
+        {
+            reg &= ~(k_epctl_epena | k_epctl_epdis);
+            regs[(offset + 8U) / 4U] |= k_epint_epdisd;
+        }
+    }
+    [[nodiscard]] uint32_t to_dma(const void*) noexcept override
+    {
+        ADD_FAILURE() << "to_dma must not be called in Slave/FIFO mode";
+        return 0U;
+    }
+    void delay_us(uint32_t time) noexcept override
+    {
+        elapsed_us += time;
+    }
+    void push_rx_status(uint8_t epnum, uint32_t bcnt, uint32_t pktsts)
+    {
+        ASSERT_LT(rx_status_tail, rx_status_q.size());
+        rx_status_q[rx_status_tail++] =
+            (epnum & k_grxstsp_epnum_mask) |
+            ((bcnt << k_grxstsp_bcnt_shift) & k_grxstsp_bcnt_mask) |
+            ((pktsts << k_grxstsp_pktsts_shift) & k_grxstsp_pktsts_mask);
+    }
+    void push_rx_bytes(std::span<const uint8_t> data)
+    {
+        const size_t words = (data.size() + 3U) / 4U;
+        for (size_t w = 0U; w < words; ++w)
+        {
+            uint32_t word = 0U;
+            for (size_t b = 0U; b < 4U && w * 4U + b < data.size(); ++b)
+            {
+                word |= static_cast<uint32_t>(data[w * 4U + b]) << (b * 8U);
+            }
+            ASSERT_LT(rx_fifo_tail, rx_fifo.size());
+            rx_fifo[rx_fifo_tail++] = word;
+        }
+    }
+    void push_setup(const usb::setup_packet& packet)
+    {
+        std::array<uint8_t, 8U> raw{};
+        ASSERT_EQ(usb::encode_setup(packet, raw), error::ok);
+        push_rx_status(0U, 8U, k_grxstsp_pktsts_setup_data);
+        push_rx_bytes(raw);
+        push_rx_status(0U, 0U, k_grxstsp_pktsts_setup_comp);
+        regs[doepint(0U) / 4U] |= k_epint_stup;
+    }
+    void push_out_packet(uint8_t epnum, std::span<const uint8_t> data, bool complete_xfr = true)
+    {
+        push_rx_status(epnum, static_cast<uint32_t>(data.size()), k_grxstsp_pktsts_out_data);
+        push_rx_bytes(data);
+        if (complete_xfr)
+        {
+            push_rx_status(epnum, 0U, k_grxstsp_pktsts_out_comp);
+            regs[doepctl(epnum) / 4U] &= ~k_epctl_epena;
+            regs[doepint(epnum) / 4U] |= k_epint_xfrc;
+        }
+    }
+    void complete_in(uint8_t epnum)
+    {
+        regs[diepctl(epnum) / 4U] &= ~k_epctl_epena;
+        regs[dieptsiz(epnum) / 4U] &= ~k_tsiz_xfrsiz_mask;
+        regs[diepint(epnum) / 4U] |= k_epint_xfrc;
+    }
+    [[nodiscard]] std::array<uint8_t, 256U> read_tx_bytes(uint8_t epnum, size_t byte_count) const
+    {
+        std::array<uint8_t, 256U> out{};
+        for (size_t i = 0U; i < byte_count && i / 4U < tx_fifo_words[epnum]; ++i)
+        {
+            out[i] = static_cast<uint8_t>((tx_fifo[epnum][i / 4U] >> ((i % 4U) * 8U)) & 0xFFU);
+        }
+        return out;
+    }
+};
+
+dwc2_dcd_config stm32f407_config() noexcept
+{
+    dwc2_dcd_config cfg{};
+    cfg.dma_enabled = false;
+    cfg.fifo_words = 320U;
+    cfg.rx_fifo_words = 128U;
+    cfg.ep0_tx_fifo_words = 32U;
+    cfg.endpoint_count = 4U;
+    cfg.max_speed = usb::speed::full;
+    return cfg;
+}
+
+TEST(dwc2_slave_device, init_preserves_phy_and_enumerates_full_ch9)
+{
+    slave_hardware hw{};
+    hw.regs[k_gusbcfg / 4U] = k_gusbcfg_physel | (6U << k_gusbcfg_trdt_shift);
+    dwc2_dcd controller{hw, stm32f407_config()};
+    descriptors source{};
+    iris::device::device_stack<> stack{controller, source};
+    listener observer{};
+    stack.set_listener(&observer);
+
+    EXPECT_EQ(controller.capabilities().max_speed, usb::speed::full);
+    EXPECT_EQ(controller.capabilities().endpoint_count, 4U);
+
+    ASSERT_EQ(stack.start(), error::ok);
+    EXPECT_EQ(hw.read32(k_gusbcfg) & (k_gusbcfg_physel | k_gusbcfg_trdt_mask | k_gusbcfg_fdmod),
+              k_gusbcfg_physel | (6U << k_gusbcfg_trdt_shift) | k_gusbcfg_fdmod);
+    EXPECT_EQ(hw.read32(k_gahbcfg) & k_gahbcfg_dmaen, 0U);
+    EXPECT_NE(hw.read32(k_gahbcfg) & k_gahbcfg_gintmsk, 0U);
+    EXPECT_NE(hw.read32(k_gintmsk) & k_gintsts_rxflvl, 0U);
+    EXPECT_EQ(hw.read32(k_grxfsiz), 128U);
+    EXPECT_EQ(hw.read32(k_gnptxfsiz), (32U << 16U) | 128U);
+
+    // Bus reset + FS enum done.
+    hw.regs[k_gintsts / 4U] |= k_gintsts_usbrst;
+    controller.handle_irq();
+    hw.regs[k_dsts / 4U] = 3U << k_dsts_enumspd_shift;
+    hw.regs[k_gintsts / 4U] |= k_gintsts_enumdne;
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(stack.bus_speed(), usb::speed::full);
+    EXPECT_EQ(stack.state(), iris::device::device_state::default_);
+
+    // GET_DESCRIPTOR (Device, 18 bytes) -> DFIFO(0) IN + Status OUT ZLP.
+    hw.push_setup({0x80U, 6U, 0x0100U, 0U, 18U});
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(hw.tx_fifo_words[0U], 5U);
+    const auto tx_dev = hw.read_tx_bytes(0U, 18U);
+    EXPECT_TRUE(std::equal(source.device.begin(), source.device.end(), tx_dev.begin()));
+    hw.complete_in(0U);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    hw.push_out_packet(0U, {});
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+
+    // SET_ADDRESS (9) -> ST RM0090 §34.17.3 writes DCFG.DAD before Status IN ZLP (DWC2 hardware
+    // applies the new address automatically after Status IN completes).
+    hw.tx_fifo_words[0U] = 0U;
+    hw.push_setup({0x00U, 5U, 9U, 0U, 0U});
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(hw.read32(k_dcfg) & k_dcfg_dad_mask, 9U << k_dcfg_dad_shift);
+    EXPECT_EQ(hw.tx_fifo_words[0U], 0U);
+    hw.complete_in(0U);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(stack.address(), 9U);
+
+    // SET_CONFIGURATION (1) -> opens Bulk EP1 OUT/IN.
+    hw.push_setup({0x00U, 9U, 1U, 0U, 0U});
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    hw.complete_in(0U);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(stack.state(), iris::device::device_state::configured);
+
+    // Bulk OUT multi-packet + short packet (64 + 7 = 71 bytes).
+    std::array<uint8_t, 80U> rx_buf{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{1U}, rx_buf), error::ok);
+    std::array<uint8_t, 64U> pkt1{};
+    pkt1.fill(0x42U);
+    hw.push_out_packet(1U, pkt1);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(observer.count, 0U);
+    std::array<uint8_t, 7U> pkt2{1U, 2U, 3U, 4U, 5U, 6U, 7U};
+    hw.push_out_packet(1U, pkt2);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(observer.count, 1U);
+    EXPECT_EQ(observer.last.actual_length, 71U);
+    EXPECT_EQ(rx_buf[63U], 0x42U);
+    EXPECT_EQ(rx_buf[70U], 7U);
+
+    // Bulk IN with partial TxFIFO space -> DIEPEMPMSK / TXFE pump.
+    hw.use_tx_space_override = true;
+    hw.tx_space_override[1U] = 2U; // Only 8 bytes fit initially.
+    std::array<uint8_t, 19U> tx_buf{};
+    for (size_t i = 0U; i < tx_buf.size(); ++i)
+    {
+        tx_buf[i] = static_cast<uint8_t>(0xA0U + i);
+    }
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, tx_buf), error::ok);
+    EXPECT_EQ(hw.tx_fifo_words[1U], 2U);
+    EXPECT_NE(hw.read32(k_diepempmsk) & (1U << 1U), 0U);
+    // Simulate TxFIFO becoming available + TXFE interrupt.
+    hw.tx_space_override[1U] = 16U;
+    hw.regs[diepint(1U) / 4U] |= k_epint_txfe;
+    controller.handle_irq();
+    EXPECT_EQ(hw.tx_fifo_words[1U], 5U);
+    EXPECT_EQ(hw.read32(k_diepempmsk) & (1U << 1U), 0U);
+    const auto sent = hw.read_tx_bytes(1U, 19U);
+    EXPECT_TRUE(std::equal(tx_buf.begin(), tx_buf.end(), sent.begin()));
+    hw.complete_in(1U);
+    controller.handle_irq();
+    ASSERT_EQ(stack.poll(), error::ok);
+    EXPECT_EQ(observer.count, 2U);
+    EXPECT_EQ(observer.last.actual_length, 19U);
+}
+
+TEST(dwc2_slave_device, fifo_budget_4ep_bounds_iso_stall_reset_disconnect)
+{
+    slave_hardware hw{};
+    dwc2_dcd controller{hw, stm32f407_config()};
+    pal::dcd_event event{};
+    ASSERT_EQ(controller.init(), error::ok);
+
+    // 4-endpoint bounds: EP0..EP3 valid, EP4 rejected.
+    EXPECT_EQ(
+        controller.open_endpoint({usb::endpoint_address{0x84U}, usb::transfer_type::bulk, 64U}),
+        error::invalid_argument);
+    EXPECT_EQ(controller.open_endpoint({usb::endpoint_address{4U}, usb::transfer_type::bulk, 64U}),
+              error::invalid_argument);
+
+    // 320-word FIFO budget: RX=128, EP0_TX=32 -> 160 words remaining.
+    // EP1 IN (Interrupt 64B = 16 words) -> start 160, depth 16.
+    ASSERT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x81U}, usb::transfer_type::interrupt, 64U}),
+              error::ok);
+    // EP2 IN (Isochronous 512B = 128 words) -> start 176, depth 128 (total 304 <= 320).
+    ASSERT_EQ(controller.open_endpoint(
+                  {usb::endpoint_address{0x82U}, usb::transfer_type::isochronous, 512U}),
+              error::ok);
+    // EP3 IN (Bulk 128B = 32 words) -> 304 + 32 = 336 > 320 -> table_full!
+    EXPECT_EQ(
+        controller.open_endpoint({usb::endpoint_address{0x83U}, usb::transfer_type::bulk, 128U}),
+        error::table_full);
+    // EP3 IN (Bulk 64B = 16 words) -> 304 + 16 = 320 -> fits exactly!
+    ASSERT_EQ(
+        controller.open_endpoint({usb::endpoint_address{0x83U}, usb::transfer_type::bulk, 64U}),
+        error::ok);
+
+    // Isochronous even/odd frame selection (FNSOF[0] == 0 -> SODDFRM, FNSOF[0] == 1 -> SEVNFRM).
+    std::array<uint8_t, 64U> iso_buf{};
+    hw.regs[k_dsts / 4U] = 0U << k_dsts_fnsof_shift;
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x82U}, iso_buf), error::ok);
+    EXPECT_NE(hw.read32(diepctl(2U)) & k_epctl_soddfrm, 0U);
+    hw.complete_in(2U);
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.actual_length, 64U);
+
+    hw.regs[k_dsts / 4U] = 1U << k_dsts_fnsof_shift;
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x82U}, iso_buf), error::ok);
+    EXPECT_NE(hw.read32(diepctl(2U)) & k_epctl_sevnfrm, 0U);
+    hw.complete_in(2U);
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+
+    // Stall & Clear-Stall.
+    std::array<uint8_t, 8U> int_buf{};
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, int_buf), error::ok);
+    ASSERT_EQ(controller.stall_endpoint(usb::endpoint_address{0x81U}), error::ok);
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::stalled);
+    EXPECT_NE(hw.read32(diepctl(1U)) & k_epctl_stall, 0U);
+    EXPECT_EQ(controller.submit_transfer(usb::endpoint_address{0x81U}, int_buf), error::stall);
+    ASSERT_EQ(controller.clear_stall(usb::endpoint_address{0x81U}), error::ok);
+    EXPECT_EQ(hw.read32(diepctl(1U)) & k_epctl_stall, 0U);
+    EXPECT_NE(hw.read32(diepctl(1U)) & k_epctl_sd0pid, 0U);
+
+    // Bus reset cancels active transfer and clears DIEPEMPMSK.
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x83U}, int_buf), error::ok);
+    hw.regs[k_gintsts / 4U] |= k_gintsts_usbrst;
+    controller.handle_irq();
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+    EXPECT_EQ(hw.read32(k_diepempmsk), 0U);
+
+    // Soft disconnect cancels active transfer and asserts SDIS.
+    ASSERT_EQ(controller.connect(), error::ok);
+    EXPECT_EQ(hw.read32(k_dctl) & k_dctl_sdis, 0U);
+    ASSERT_EQ(controller.submit_transfer(usb::endpoint_address{0x83U}, int_buf), error::ok);
+    ASSERT_EQ(controller.disconnect(), error::ok);
+    EXPECT_NE(hw.read32(k_dctl) & k_dctl_sdis, 0U);
+    ASSERT_TRUE(controller.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
+}
+
+TEST(dwc2_slave_device, invalid_config_rejected)
+{
+    slave_hardware hw{};
+    dwc2_dcd_config bad_ep = stm32f407_config();
+    bad_ep.endpoint_count = 0U;
+    EXPECT_EQ(dwc2_dcd(hw, bad_ep).init(), error::invalid_argument);
+    bad_ep.endpoint_count = 9U;
+    EXPECT_EQ(dwc2_dcd(hw, bad_ep).init(), error::invalid_argument);
+
+    dwc2_dcd_config bad_fifo = stm32f407_config();
+    bad_fifo.rx_fifo_words = 300U;
+    bad_fifo.ep0_tx_fifo_words = 32U;
+    EXPECT_EQ(dwc2_dcd(hw, bad_fifo).init(), error::invalid_argument);
+}
 } // namespace

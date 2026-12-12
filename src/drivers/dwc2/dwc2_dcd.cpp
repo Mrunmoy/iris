@@ -44,7 +44,13 @@ namespace
 // ── construction ─────────────────────────────────────────────
 dwc2_dcd::dwc2_dcd(dwc2_mmio& io, usb::speed max_speed) noexcept
     : m_io(io)
-    , m_max_speed(max_speed)
+    , m_config{}
+{
+    m_config.max_speed = max_speed;
+}
+dwc2_dcd::dwc2_dcd(dwc2_mmio& io, const dwc2_dcd_config& cfg) noexcept
+    : m_io(io)
+    , m_config(cfg)
 {
 }
 // ── controller contract ──────────────────────────────────────
@@ -54,28 +60,56 @@ core::error dwc2_dcd::init() noexcept
     {
         return core::error::busy;
     }
+    if (m_config.endpoint_count == 0U || m_config.endpoint_count > k_endpoint_count ||
+        m_config.rx_fifo_words == 0U || m_config.ep0_tx_fifo_words == 0U ||
+        static_cast<uint32_t>(m_config.rx_fifo_words) + m_config.ep0_tx_fifo_words >
+            m_config.fifo_words)
+    {
+        return core::error::invalid_argument;
+    }
     m_initialized = false;
-    if (m_max_speed == usb::speed::low || !reset_core(m_io))
+    const uint32_t pre_reset_gusbcfg = m_io.read32(k_gusbcfg);
+    if (m_config.max_speed == usb::speed::low || !reset_core(m_io))
     {
         return core::error::io_error;
     }
-    m_io.write32(k_gusbcfg, (m_io.read32(k_gusbcfg) & ~k_gusbcfg_fhmod) | k_gusbcfg_fdmod);
+    uint32_t gusbcfg = (m_io.read32(k_gusbcfg) & ~k_gusbcfg_fhmod) | k_gusbcfg_fdmod;
+    constexpr uint32_t k_phy_preserve = k_gusbcfg_physel | k_gusbcfg_trdt_mask;
+    if ((pre_reset_gusbcfg & k_phy_preserve) != 0U)
+    {
+        gusbcfg = (gusbcfg & ~k_phy_preserve) | (pre_reset_gusbcfg & k_phy_preserve);
+    }
+    m_io.write32(k_gusbcfg, gusbcfg);
     m_io.delay_us(25000U);
     m_io.write32(k_dctl, k_dctl_sdis);
-    m_io.write32(k_gahbcfg, k_gahbcfg_dmaen | k_gahbcfg_gintmsk);
-    m_io.write32(k_dcfg, m_max_speed == usb::speed::high ? 0U : 3U);
-    m_io.write32(k_grxfsiz, 512U);
-    m_io.write32(k_gnptxfsiz, (64U << 16U) | 512U);
-    for (uint8_t index = 0U; index < 7U; ++index)
+    m_io.write32(k_gahbcfg,
+                 m_config.dma_enabled ? (k_gahbcfg_dmaen | k_gahbcfg_gintmsk) : k_gahbcfg_gintmsk);
+    m_io.write32(k_dcfg, m_config.max_speed == usb::speed::high ? 0U : 3U);
+    m_io.write32(k_grxfsiz, m_config.rx_fifo_words);
+    m_io.write32(k_gnptxfsiz, (static_cast<uint32_t>(m_config.ep0_tx_fifo_words) << 16U) |
+                                  m_config.rx_fifo_words);
+    for (uint8_t index = 0U; index + 1U < m_config.endpoint_count; ++index)
     {
         m_io.write32(dieptxf(index), 0U);
     }
-    m_io.write32(k_diepmsk, k_epint_xfrc | k_epint_ahberr);
-    m_io.write32(k_doepmsk, k_epint_xfrc | k_epint_ahberr | k_epint_stup);
+    if (!m_config.dma_enabled)
+    {
+        flush_tx_fifo(k_grstctl_txfnum_all);
+        flush_rx_fifo();
+        m_io.write32(k_diepempmsk, 0U);
+    }
+    m_io.write32(k_diepmsk, m_config.dma_enabled ? (k_epint_xfrc | k_epint_ahberr) : k_epint_xfrc);
+    m_io.write32(k_doepmsk, m_config.dma_enabled ? (k_epint_xfrc | k_epint_ahberr | k_epint_stup)
+                                                 : (k_epint_xfrc | k_epint_stup));
     m_io.write32(k_daintmsk, 0x10001U);
     m_io.write32(k_gintsts, 0xFFFFFFFFU);
-    m_io.write32(k_gintmsk, k_gintsts_usbrst | k_gintsts_enumdne | k_gintsts_iepint |
-                                k_gintsts_oepint | k_gintsts_usbsusp | k_gintsts_wkupint);
+    uint32_t gintmsk = k_gintsts_usbrst | k_gintsts_enumdne | k_gintsts_iepint | k_gintsts_oepint |
+                       k_gintsts_usbsusp | k_gintsts_wkupint;
+    if (!m_config.dma_enabled)
+    {
+        gintmsk |= k_gintsts_rxflvl;
+    }
+    m_io.write32(k_gintmsk, gintmsk);
     for (uint8_t index = 0U; index < 16U; ++index)
     {
         endpoint& ep = m_endpoints[index];
@@ -111,6 +145,28 @@ core::error dwc2_dcd::disconnect() noexcept
         return core::error::invalid_state;
     }
     m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_sdis);
+    if (!m_config.dma_enabled)
+    {
+        m_io.write32(k_diepempmsk, 0U);
+        for (endpoint& ep : m_endpoints)
+        {
+            if (!ep.open)
+            {
+                continue;
+            }
+            const usb::endpoint_address address = ep.config.address;
+            m_io.write32(control(address), m_io.read32(control(address)) | k_epctl_snak);
+            m_io.write32(interrupt(address), 0xFFFFFFFFU);
+            if (ep.active)
+            {
+                finish(ep, pal::transfer_status::cancelled);
+            }
+        }
+        flush_tx_fifo(k_grstctl_txfnum_all);
+        flush_rx_fifo();
+        m_address_pending = false;
+        return core::error::ok;
+    }
     for (endpoint& ep : m_endpoints)
     {
         if (!ep.open)
@@ -131,7 +187,7 @@ core::error dwc2_dcd::disconnect() noexcept
 }
 pal::dcd_capabilities dwc2_dcd::capabilities() const noexcept
 {
-    return {m_max_speed, k_endpoint_count, true, false};
+    return {m_config.max_speed, m_config.endpoint_count, true, false};
 }
 core::error dwc2_dcd::set_address(uint8_t address) noexcept
 {
@@ -144,6 +200,15 @@ core::error dwc2_dcd::set_address(uint8_t address) noexcept
         return core::error::invalid_argument;
     }
     m_address = address;
+    if (!m_config.dma_enabled)
+    {
+        // ST RM0090 §34.17.3: DWC2 hardware latches the new device address internally and
+        // activates it automatically after the Status IN ZLP completes.
+        m_io.write32(k_dcfg, (m_io.read32(k_dcfg) & ~k_dcfg_dad_mask) |
+                                 (static_cast<uint32_t>(m_address) << k_dcfg_dad_shift));
+        m_address_pending = false;
+        return core::error::ok;
+    }
     m_address_pending = true;
     return core::error::ok;
 }
@@ -154,12 +219,12 @@ core::error dwc2_dcd::open_endpoint(const pal::dcd_endpoint_config& config) noex
         return core::error::invalid_state;
     }
     if (!config.address.is_valid() || config.address.number() == 0U ||
-        config.address.number() >= k_endpoint_count || config.type == usb::transfer_type::control ||
-        static_cast<uint8_t>(config.type) > 3U || config.max_packet_size == 0U ||
-        config.max_packet_size > 1024U || config.transactions_per_microframe == 0U ||
-        config.transactions_per_microframe > 3U ||
+        config.address.number() >= m_config.endpoint_count ||
+        config.type == usb::transfer_type::control || static_cast<uint8_t>(config.type) > 3U ||
+        config.max_packet_size == 0U || config.max_packet_size > 1024U ||
+        config.transactions_per_microframe == 0U || config.transactions_per_microframe > 3U ||
         (config.transactions_per_microframe > 1U &&
-         (m_max_speed != usb::speed::high || config.type == usb::transfer_type::bulk)))
+         (m_config.max_speed != usb::speed::high || config.type == usb::transfer_type::bulk)))
     {
         return core::error::invalid_argument;
     }
@@ -170,7 +235,6 @@ core::error dwc2_dcd::open_endpoint(const pal::dcd_endpoint_config& config) noex
         return core::error::already_exists;
     }
     // Allocate a dedicated IN FIFO without overlapping live endpoint FIFOs.
-    // Default profile uses 1024 words: RX 512, EP0 TX 64, remaining TX 448.
     if (config.address.dir() == usb::direction::in)
     {
         const uint16_t depth = static_cast<uint16_t>(std::max<uint32_t>(
@@ -178,9 +242,12 @@ core::error dwc2_dcd::open_endpoint(const pal::dcd_endpoint_config& config) noex
             (static_cast<uint32_t>(config.max_packet_size) * config.transactions_per_microframe +
              3U) /
                 4U));
-        uint16_t start = 576U;
+        const uint16_t fifo_base =
+            static_cast<uint16_t>(m_config.rx_fifo_words + m_config.ep0_tx_fifo_words);
+        uint16_t start = fifo_base;
         bool allocated = false;
-        for (uint16_t candidate = 576U; candidate + depth <= 1024U; ++candidate)
+        for (uint16_t candidate = fifo_base;
+             static_cast<uint32_t>(candidate) + depth <= m_config.fifo_words; ++candidate)
         {
             bool overlap = false;
             for (const endpoint& other : m_endpoints)
@@ -243,6 +310,8 @@ core::error dwc2_dcd::close_endpoint(usb::endpoint_address address) noexcept
         finish(*ep, pal::transfer_status::cancelled);
     }
     ep->open = false;
+    ep->fifo_start = 0U;
+    ep->fifo_depth = 0U;
     m_io.write32(control(address), 0U);
     m_io.write32(k_daintmsk, m_io.read32(k_daintmsk) & ~mask_bit(address));
     return core::error::ok;
@@ -353,7 +422,7 @@ bool dwc2_dcd::poll_event(pal::dcd_event& event) noexcept
 // ── packet engine ────────────────────────────────────────────
 dwc2_dcd::endpoint* dwc2_dcd::find(usb::endpoint_address address) noexcept
 {
-    if (!address.is_valid() || address.number() >= k_endpoint_count)
+    if (!address.is_valid() || address.number() >= m_config.endpoint_count)
     {
         return nullptr;
     }
@@ -362,20 +431,59 @@ dwc2_dcd::endpoint* dwc2_dcd::find(usb::endpoint_address address) noexcept
 }
 bool dwc2_dcd::stop(endpoint& ep) noexcept
 {
-    const uint32_t offset = control(ep.config.address);
+    const usb::endpoint_address address = ep.config.address;
+    const bool input = address.dir() == usb::direction::in;
+    if (!m_config.dma_enabled && input)
+    {
+        m_io.write32(k_diepempmsk, m_io.read32(k_diepempmsk) & ~(1U << address.number()));
+    }
+    const uint32_t offset = control(address);
     const uint32_t value = m_io.read32(offset);
+    if (!m_config.dma_enabled && address.raw() == 0U)
+    {
+        // DOEPCTL0.EPDIS is read-only on DWC2; assert SNAK so OUT data is NAKed while SETUP stays
+        // enabled.
+        m_io.write32(offset, value | k_epctl_snak);
+        return true;
+    }
     if ((value & k_epctl_epena) != 0U)
     {
+        const bool need_goutnak = !m_config.dma_enabled && !input && address.number() != 0U;
+        if (need_goutnak)
+        {
+            m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_sgonak);
+            for (uint32_t wait = 0U; wait < 100U; ++wait)
+            {
+                if ((m_io.read32(k_gintsts) & k_gintsts_goutnakeff) != 0U)
+                {
+                    break;
+                }
+                m_io.delay_us(1U);
+            }
+        }
         m_io.write32(offset, value | k_epctl_snak | k_epctl_epdis);
+        bool disabled = false;
         for (uint32_t count = 0U; count < 10000U; ++count)
         {
             if ((m_io.read32(offset) & k_epctl_epena) == 0U)
             {
-                return true;
+                disabled = true;
+                break;
             }
             m_io.delay_us(1U);
         }
-        return false;
+        if (need_goutnak)
+        {
+            m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_cgonak);
+        }
+        if (!disabled)
+        {
+            return false;
+        }
+    }
+    if (!m_config.dma_enabled && input)
+    {
+        flush_tx_fifo(address.number());
     }
     return true;
 }
@@ -400,6 +508,9 @@ void dwc2_dcd::finish(endpoint& ep, pal::transfer_status status) noexcept
     }
     ep.active = false;
     ep.buffer = {};
+    ep.fifo_written = 0U;
+    ep.chunk_received = 0U;
+    ep.rx_overflow = false;
     --m_pending;
 }
 void dwc2_dcd::program(endpoint& ep) noexcept
@@ -413,7 +524,10 @@ void dwc2_dcd::program(endpoint& ep) noexcept
         ep.length == 0U ? 1U
                         : (ep.length + ep.config.max_packet_size - 1U) / ep.config.max_packet_size;
     ep.programmed = input ? ep.length : packets * ep.config.max_packet_size;
-    if (input && ep.length != 0U)
+    ep.fifo_written = 0U;
+    ep.chunk_received = 0U;
+    ep.rx_overflow = false;
+    if (m_config.dma_enabled && input && ep.length != 0U)
     {
         std::copy_n(ep.buffer.data() + ep.actual, ep.length, ep.dma.data());
     }
@@ -425,17 +539,25 @@ void dwc2_dcd::program(endpoint& ep) noexcept
     }
     if (address.raw() == 0U)
     {
-        size |= 1U << k_doeptsiz_stupcnt_shift;
+        size |= (m_config.dma_enabled ? 1U : 3U) << k_doeptsiz_stupcnt_shift;
     }
     m_io.write32(size_register(address), size);
-    m_io.write32(dma_register(address), m_io.to_dma(ep.dma.data()));
+    if (m_config.dma_enabled)
+    {
+        m_io.write32(dma_register(address), m_io.to_dma(ep.dma.data()));
+    }
     uint32_t value = m_io.read32(control(address)) & ~(k_epctl_epdis | k_epctl_snak);
     if (ep.config.type == usb::transfer_type::isochronous)
     {
         value &= ~(3U << 28U);
-        value |= ((m_io.read32(k_dsts) >> k_dsts_fnsof_shift) & 1U) == 0U ? 1U << 29U : 1U << 28U;
+        value |= ((m_io.read32(k_dsts) >> k_dsts_fnsof_shift) & 1U) == 0U ? k_epctl_soddfrm
+                                                                          : k_epctl_sevnfrm;
     }
     m_io.write32(control(address), value | k_epctl_epena | k_epctl_cnak);
+    if (!m_config.dma_enabled && input && ep.length != 0U)
+    {
+        write_tx_fifo(ep);
+    }
 }
 void dwc2_dcd::prime_setup() noexcept
 {
@@ -444,16 +566,145 @@ void dwc2_dcd::prime_setup() noexcept
     {
         return;
     }
+    if (m_config.dma_enabled)
+    {
+        m_io.write32(doeptsiz(0U),
+                     (1U << k_doeptsiz_stupcnt_shift) | (1U << k_tsiz_pktcnt_shift) | 64U);
+        m_io.write32(doepdma(0U), m_io.to_dma(ep.dma.data()));
+        m_io.write32(doepctl(0U), (m_io.read32(doepctl(0U)) & ~(k_epctl_epdis | k_epctl_snak)) |
+                                      k_epctl_epena | k_epctl_cnak | k_epctl_usbaep);
+        return;
+    }
+    // Slave/FIFO mode: arm EP0 OUT for up to 3 back-to-back SETUP packets while NAKing
+    // premature non-SETUP OUT packets until submit_transfer() clears NAK.
     m_io.write32(doeptsiz(0U),
-                 (1U << k_doeptsiz_stupcnt_shift) | (1U << k_tsiz_pktcnt_shift) | 64U);
-    m_io.write32(doepdma(0U), m_io.to_dma(ep.dma.data()));
-    m_io.write32(doepctl(0U), (m_io.read32(doepctl(0U)) & ~(k_epctl_epdis | k_epctl_snak)) |
-                                  k_epctl_epena | k_epctl_cnak | k_epctl_usbaep);
+                 (3U << k_doeptsiz_stupcnt_shift) | (1U << k_tsiz_pktcnt_shift) | 24U);
+    m_io.write32(doepctl(0U), (m_io.read32(doepctl(0U)) & ~(k_epctl_epdis | k_epctl_cnak)) |
+                                  k_epctl_epena | k_epctl_snak | k_epctl_usbaep);
+}
+void dwc2_dcd::flush_rx_fifo() noexcept
+{
+    m_io.write32(k_grstctl, k_grstctl_rxfflsh);
+    for (uint32_t count = 0U; count < 10000U; ++count)
+    {
+        if ((m_io.read32(k_grstctl) & k_grstctl_rxfflsh) == 0U)
+        {
+            break;
+        }
+        m_io.delay_us(1U);
+    }
+    m_io.delay_us(3U);
+}
+void dwc2_dcd::flush_tx_fifo(uint8_t num) noexcept
+{
+    m_io.write32(k_grstctl,
+                 k_grstctl_txfflsh | (static_cast<uint32_t>(num) << k_grstctl_txfnum_shift));
+    for (uint32_t count = 0U; count < 10000U; ++count)
+    {
+        if ((m_io.read32(k_grstctl) & k_grstctl_txfflsh) == 0U)
+        {
+            break;
+        }
+        m_io.delay_us(1U);
+    }
+    m_io.delay_us(3U);
+}
+void dwc2_dcd::write_tx_fifo(endpoint& ep) noexcept
+{
+    const uint8_t epnum = ep.config.address.number();
+    while (ep.fifo_written < ep.length)
+    {
+        const uint32_t remaining = ep.length - ep.fifo_written;
+        const uint32_t avail_words = m_io.read32(dtxfsts(epnum)) & k_dtxfsts_ineptfsav_mask;
+        if (avail_words == 0U)
+        {
+            m_io.write32(k_diepempmsk, m_io.read32(k_diepempmsk) | (1U << epnum));
+            return;
+        }
+        const uint32_t words_needed = (remaining + 3U) / 4U;
+        const uint32_t words_to_write = std::min(avail_words, words_needed);
+        const uint8_t* src = ep.buffer.data() + ep.actual + ep.fifo_written;
+        for (uint32_t word_idx = 0U; word_idx < words_to_write; ++word_idx)
+        {
+            const uint32_t left = ep.length - ep.fifo_written;
+            const uint32_t count = std::min<uint32_t>(4U, left);
+            uint32_t word = 0U;
+            for (uint32_t byte_idx = 0U; byte_idx < count; ++byte_idx)
+            {
+                word |= static_cast<uint32_t>(src[byte_idx]) << (byte_idx * 8U);
+            }
+            m_io.write32(dfifo(epnum), word);
+            src += count;
+            ep.fifo_written += count;
+        }
+    }
+    m_io.write32(k_diepempmsk, m_io.read32(k_diepempmsk) & ~(1U << epnum));
+}
+void dwc2_dcd::handle_rxflvl() noexcept
+{
+    const uint32_t grxstsp = m_io.read32(k_grxstsp);
+    const uint8_t epnum = static_cast<uint8_t>(grxstsp & k_grxstsp_epnum_mask);
+    const uint32_t bcnt = (grxstsp & k_grxstsp_bcnt_mask) >> k_grxstsp_bcnt_shift;
+    const uint32_t pktsts = (grxstsp & k_grxstsp_pktsts_mask) >> k_grxstsp_pktsts_shift;
+    const uint32_t word_count = (bcnt + 3U) / 4U;
+
+    if (pktsts == k_grxstsp_pktsts_setup_data)
+    {
+        uint32_t copied = 0U;
+        for (uint32_t word_idx = 0U; word_idx < word_count; ++word_idx)
+        {
+            const uint32_t word = m_io.read32(dfifo(0U));
+            for (uint32_t byte_idx = 0U; byte_idx < 4U && copied < bcnt; ++byte_idx, ++copied)
+            {
+                if (copied < m_setup_buf.size())
+                {
+                    m_setup_buf[copied] = static_cast<uint8_t>((word >> (byte_idx * 8U)) & 0xFFU);
+                }
+            }
+        }
+        return;
+    }
+
+    if (pktsts == k_grxstsp_pktsts_out_data)
+    {
+        endpoint* const ep = epnum < m_config.endpoint_count ? &m_endpoints[epnum] : nullptr;
+        const bool can_store = ep != nullptr && ep->active;
+        if (can_store && ep->chunk_received + bcnt > ep->length)
+        {
+            ep->rx_overflow = true;
+        }
+        uint32_t offset = 0U;
+        for (uint32_t word_idx = 0U; word_idx < word_count; ++word_idx)
+        {
+            const uint32_t word = m_io.read32(dfifo(0U));
+            for (uint32_t byte_idx = 0U; byte_idx < 4U && offset < bcnt; ++byte_idx, ++offset)
+            {
+                if (can_store && !ep->rx_overflow)
+                {
+                    const uint32_t dst_index = ep->actual + ep->chunk_received;
+                    if (dst_index < ep->buffer.size())
+                    {
+                        ep->buffer[dst_index] =
+                            static_cast<uint8_t>((word >> (byte_idx * 8U)) & 0xFFU);
+                        ++ep->chunk_received;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // PKTSTS == 1 (GOUTNAK), 3 (OUT_COMP), 4 (SETUP_COMP) carry no data payload words.
 }
 void dwc2_dcd::endpoint_irq(endpoint& ep, uint32_t flags) noexcept
 {
+    const usb::endpoint_address address = ep.config.address;
+    const bool input = address.dir() == usb::direction::in;
     if (!ep.active)
     {
+        if (!m_config.dma_enabled && input && (flags & k_epint_txfe) != 0U)
+        {
+            m_io.write32(k_diepempmsk, m_io.read32(k_diepempmsk) & ~(1U << address.number()));
+        }
         return;
     }
     if ((flags & k_epint_ahberr) != 0U)
@@ -461,20 +712,46 @@ void dwc2_dcd::endpoint_irq(endpoint& ep, uint32_t flags) noexcept
         finish(ep, pal::transfer_status::failed);
         return;
     }
+    if (!m_config.dma_enabled && input && (flags & k_epint_txfe) != 0U)
+    {
+        write_tx_fifo(ep);
+    }
     if ((flags & k_epint_xfrc) == 0U)
     {
         return;
     }
-    const uint32_t remaining = m_io.read32(size_register(ep.config.address)) & k_tsiz_xfrsiz_mask;
-    const uint32_t moved = ep.programmed - std::min(remaining, ep.programmed);
-    if (moved > ep.length)
+    if (!m_config.dma_enabled && input)
     {
-        finish(ep, pal::transfer_status::failed);
-        return;
+        m_io.write32(k_diepempmsk, m_io.read32(k_diepempmsk) & ~(1U << address.number()));
     }
-    if (ep.config.address.dir() == usb::direction::out && moved != 0U)
+    uint32_t moved = 0U;
+    if (!m_config.dma_enabled && !input)
     {
-        std::copy_n(ep.dma.data(), moved, ep.buffer.data() + ep.actual);
+        if (ep.rx_overflow)
+        {
+            finish(ep, pal::transfer_status::failed);
+            if (address.number() == 0U)
+            {
+                prime_setup();
+            }
+            return;
+        }
+        moved = ep.chunk_received;
+        ep.chunk_received = 0U;
+    }
+    else
+    {
+        const uint32_t remaining = m_io.read32(size_register(address)) & k_tsiz_xfrsiz_mask;
+        moved = ep.programmed - std::min(remaining, ep.programmed);
+        if (moved > ep.length)
+        {
+            finish(ep, pal::transfer_status::failed);
+            return;
+        }
+        if (m_config.dma_enabled && !input && moved != 0U)
+        {
+            std::copy_n(ep.dma.data(), moved, ep.buffer.data() + ep.actual);
+        }
     }
     ep.actual += moved;
     if (moved == ep.programmed && ep.actual < ep.buffer.size())
@@ -483,14 +760,14 @@ void dwc2_dcd::endpoint_irq(endpoint& ep, uint32_t flags) noexcept
         return;
     }
     // USB-2.0 §9.4.6 / DD-003: apply only after the zero-length Status IN packet.
-    if (ep.config.address.raw() == 0x80U && ep.buffer.empty() && m_address_pending)
+    if (address.raw() == 0x80U && ep.buffer.empty() && m_address_pending)
     {
         m_io.write32(k_dcfg, (m_io.read32(k_dcfg) & ~k_dcfg_dad_mask) |
                                  (static_cast<uint32_t>(m_address) << k_dcfg_dad_shift));
         m_address_pending = false;
     }
     finish(ep, pal::transfer_status::completed);
-    if (ep.config.address.number() == 0U)
+    if (address.number() == 0U)
     {
         prime_setup();
     }
@@ -501,10 +778,14 @@ void dwc2_dcd::handle_irq() noexcept
     {
         return;
     }
-    const uint32_t status = m_io.read32(k_gintsts) & m_io.read32(k_gintmsk);
+    uint32_t status = m_io.read32(k_gintsts) & m_io.read32(k_gintmsk);
     if ((status & k_gintsts_usbrst) != 0U)
     {
-        // A bus reset quiesces endpoint DMA. DD-004 leaves endpoint configuration open.
+        // A bus reset quiesces endpoints. DD-004 leaves endpoint configuration open.
+        if (!m_config.dma_enabled)
+        {
+            m_io.write32(k_diepempmsk, 0U);
+        }
         for (endpoint& ep : m_endpoints)
         {
             if (ep.active)
@@ -516,6 +797,11 @@ void dwc2_dcd::handle_irq() noexcept
                          m_io.read32(control(ep.config.address)) &
                              ~(k_epctl_stall | k_epctl_epena | k_epctl_epdis));
             m_io.write32(interrupt(ep.config.address), 0xFFFFFFFFU);
+        }
+        if (!m_config.dma_enabled)
+        {
+            flush_tx_fifo(k_grstctl_txfnum_all);
+            flush_rx_fifo();
         }
         m_address_pending = false;
         m_suspended = false;
@@ -535,6 +821,15 @@ void dwc2_dcd::handle_irq() noexcept
             m_io.write32(k_gintsts, k_gintsts_enumdne);
         }
     }
+    if (!m_config.dma_enabled && (status & k_gintsts_rxflvl) != 0U)
+    {
+        for (uint32_t pops = 0U; pops < 64U && ((m_io.read32(k_gintsts) & k_gintsts_rxflvl) != 0U);
+             ++pops)
+        {
+            handle_rxflvl();
+        }
+        status = m_io.read32(k_gintsts) & m_io.read32(k_gintmsk);
+    }
     const uint32_t endpoints = m_io.read32(k_daint) & m_io.read32(k_daintmsk);
     // USB-2.0 §5.5.5: SETUP wins over stale IN/OUT completions in this IRQ snapshot.
     bool setup_received = false;
@@ -545,8 +840,10 @@ void dwc2_dcd::handle_irq() noexcept
         {
             return;
         }
-        const core::result<usb::setup_packet> decoded =
-            usb::decode_setup(std::span<const uint8_t>{m_endpoints[0U].dma}.first(8U));
+        const std::span<const uint8_t> setup_bytes =
+            m_config.dma_enabled ? std::span<const uint8_t>{m_endpoints[0U].dma}.first(8U)
+                                 : std::span<const uint8_t>{m_setup_buf};
+        const core::result<usb::setup_packet> decoded = usb::decode_setup(setup_bytes);
         if (!decoded)
         {
             return;
@@ -579,6 +876,7 @@ void dwc2_dcd::handle_irq() noexcept
         setup_received = true;
         prime_setup();
     }
+    const uint32_t diepempmsk = m_config.dma_enabled ? 0U : m_io.read32(k_diepempmsk);
     for (endpoint& ep : m_endpoints)
     {
         const usb::endpoint_address address = ep.config.address;
@@ -587,16 +885,19 @@ void dwc2_dcd::handle_irq() noexcept
         {
             continue;
         }
-        const uint32_t global_bit =
-            address.dir() == usb::direction::in ? k_gintsts_iepint : k_gintsts_oepint;
+        const bool input = address.dir() == usb::direction::in;
+        const uint32_t global_bit = input ? k_gintsts_iepint : k_gintsts_oepint;
         if ((status & global_bit) == 0U)
         {
             continue;
         }
-        const uint32_t mask =
-            m_io.read32(address.dir() == usb::direction::in ? k_diepmsk : k_doepmsk);
+        uint32_t mask = m_io.read32(input ? k_diepmsk : k_doepmsk);
+        if (!m_config.dma_enabled && input && ((diepempmsk & (1U << address.number())) != 0U))
+        {
+            mask |= k_epint_txfe;
+        }
         const uint32_t flags = m_io.read32(interrupt(address)) & mask;
-        m_io.write32(interrupt(address), flags);
+        m_io.write32(interrupt(address), flags & ~k_epint_txfe);
         endpoint_irq(ep, flags);
     }
     for (const uint32_t bit : {k_gintsts_usbsusp, k_gintsts_wkupint})
