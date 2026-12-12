@@ -215,22 +215,19 @@ cmake --build build/clang-fuzz --target fuzz_setup_packet fuzz_descriptors fuzz_
 
 ## How Iris Is Tested
 
-Iris is verified across **six independent layers** — from unit tests and Clang libFuzzer to bare-metal ARM silicon emulation and a real Linux 6.6.68 kernel — without requiring physical USB cables, `sudo`, or host kernel changes:
+Iris is verified across **seven independent layers** — from unit tests, Clang libFuzzer, and bare-metal QEMU emulation to real Linux 6.6.68 USB/IP and **physical embedded ARM silicon** (STM32F407 `OTG_FS` DWC2 and Zynq-7020 ZedBoard ChipIdea):
 
 | Verification Layer | What Runs & What It Proves | Result | Command |
 | :--- | :--- | :---: | :--- |
-| **1. Unit & `sim_bus` Integration** | All 15 libraries under GCC/Clang Debug and **ASan + UBSan**, including Host ↔ Device end-to-end tests (MSC, CDC, RNDIS, HID, UAC duplex PCM, UVC camera streaming) and register-level DMA emulation for DWC2 & ChipIdea | **1,131 / 1,131** | `./tools/build.sh debug` & `sanitizers` |
+| **1. Unit & `sim_bus` Integration** | All 15 libraries under GCC/Clang Debug and **ASan + UBSan**, including Host ↔ Device end-to-end tests (MSC, CDC, RNDIS, HID, UAC duplex PCM, UVC camera streaming) and register-level DMA & Slave/FIFO emulation for DWC2 & ChipIdea | **1,145 / 1,145** | `./tools/build.sh debug` & `sanitizers` |
 | **2. Specification Conformance** | Requirement-mapped conformance tests (`tests/conformance/`) covering USB 2.0 Ch. 5/8/9/10/11, OTG 2.0 timers, BOT 13-case matrix, UASP 6 IUs, CDC, RNDIS, HID, DFU 11-state FSM, UAC, UVC, Composite IAD, USB/IP | **68 / 68** | `ctest --preset host-sanitizers -L conformance` |
-| **3. Coverage-Guided Fuzzing** | 8 Clang libFuzzer targets (`-fsanitize=fuzzer-no-link,address,undefined`) hammering every untrusted wire parser (SETUP, descriptors, BOT CBW, NCM NTB, RNDIS, HID Report Descriptor, UAC/UVC, USB/IP) | **8 / 8** (65k+ runs) | `./tools/build.sh fuzz` |
+| **3. Coverage-Guided Fuzzing** | 8 Clang libFuzzer targets (`-fsanitize=fuzzer-no-link,address,undefined`) hammering every untrusted wire parser (SETUP, descriptors, BOT CBW, NCM NTB, RNDIS, HID Report Descriptor, UAC/UVC, USB/IP) | **8 / 8** (400k runs) | `./tools/build.sh fuzz` |
 | **4. Bare-Metal ARM Silicon (`qemu-system-arm`)** | Real freestanding ARMv7-A binaries linking `dwc2_hcd` and `chipidea_hcd`, driving QEMU's Synopsys DWC2 (`raspi2b` @ `0x3F980000`) & ChipIdea EHCI (`xilinx-zynq-a9` @ `0xE0002000`) MMIO + DMA against QEMU's independent `usb-hub`, `usb-storage`, `usb-kbd`, `usb-mouse`, and `usb-net` peripherals (including verifying `WRITE(10)` bytes in host `disk.img`) | **5 / 5** | `./tools/build.sh qemu-arm` |
 | **5. Real Linux 6.6.68 Kernel Interop (QEMU/KVM)** | Disposable unprivileged Linux 6.6.68 VM attaching [`iris_usblab_server`](usblab/usblab_server.cpp) over TCP USB/IP (`vhci-hcd`): `msc` (`usb-storage` + `mkfs.vfat`/mount/cache-drop/readback), `acm` (`cdc_acm` `/dev/ttyACM0`), `ecm` (`cdc_ether`), `ncm` (`cdc_ncm`), `rndis` (`rndis_host`), `hid` (`usbhid`), `composite` (simultaneous `cdc_acm` + `usbhid` via IAD), and `dfu` (`dfu-util 0.11` download + upload MD5 match); also verified under ASan + UBSan | **8 / 8** | `./tools/build.sh qemu-linux` |
-| **6. Static Embedded Gates (CI)** | ELF symbol inspection (`tools/check_no_alloc.py`), static RAM/Flash footprint (`tools/report_footprint.py`), `clang-format --Werror`, zero relative `#include ".."`, zero `(void)` casts across x86_64, ARM Cortex-M4F, and ARM Cortex-A9 on every PR | **0 alloc / 0 B RAM** | `./tools/build.sh release` & `arm` |
+| **6. Static Embedded Gates (CI)** | ELF symbol inspection (`tools/check_no_alloc.py`), static RAM/Flash footprint (`tools/report_footprint.py`), `clang-format --Werror`, zero relative `#include ".."`, zero `(void)` casts across x86_64, ARM Cortex-M4F (`104,033 B`), and ARM Cortex-A9 (`162,685 B`) | **0 alloc / 0 B RAM** | `./tools/build.sh release` & `arm` |
+| **7. Physical Silicon Qualification** | **STM32F407 (`FK407M2-ZGT6`, DWC2 `OTG_FS`)**: all 11 USB profiles enumerated on real Ubuntu Linux xHCI, bare-metal + finite FreeRTOS / ThreadX / Zephyr CDC ACM qualifications, and an **8-hour (`28,800.8 s`) continuous physical USB endurance campaign** (**9.074 GiB**, 25.33M packets, 15/15 soft-reconnects, 0 errors). **ZedBoard (`XC7Z020`, ChipIdea `USB0` + `TUSB1210`)**: 26/26 non-bus silicon checks, `IAAD`/`AAI` doorbell, and real Cortex-A9 L1 + PL310 L2 cache coherency (`J13` bus kept safely disconnected pending `JP2`/`JP3` check) | **PASS** | [`docs/PHYSICAL_QUALIFICATION_REPORT.md`](docs/PHYSICAL_QUALIFICATION_REPORT.md) |
 
-### What Requires Physical Hardware
-
-QEMU and Linux `vhci-hcd` prove protocol framing, Chapter 9 state machines, class drivers, MMIO/DMA controller logic, and real Linux kernel interoperability end-to-end. Electrical PHY behavior (D+/D− pull-ups, VBUS power, signal integrity), crystal clock jitter, real ARM D-cache coherency, and board-specific silicon errata are only exercised on physical silicon — for which the release bundles include a bootable bare-metal `kernel7.img` (for Raspberry Pi 2B DWC2) and `iris_usblab_server` (attachable over LAN from any Linux board running `vhci-hcd`).
-
-Detailed test architecture and requirement mappings live in [`docs/TEST_STRATEGY.md`](docs/TEST_STRATEGY.md), [`docs/COMPLIANCE_REPORT.md`](docs/COMPLIANCE_REPORT.md), and [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md).
+Detailed test architecture, physical silicon evidence, and requirement mappings live in [`docs/PHYSICAL_QUALIFICATION_REPORT.md`](docs/PHYSICAL_QUALIFICATION_REPORT.md), [`docs/TEST_STRATEGY.md`](docs/TEST_STRATEGY.md), [`docs/COMPLIANCE_REPORT.md`](docs/COMPLIANCE_REPORT.md), and [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md).
 
 ## Authoritative Specification Corpus
 
@@ -246,6 +243,7 @@ Raw specification PDFs are kept locally in `references/` (gitignored to respect 
 
 ## Documentation
 
+- [Physical USB Silicon Qualification Report](docs/PHYSICAL_QUALIFICATION_REPORT.md)
 - [Compliance Report](docs/COMPLIANCE_REPORT.md) & [Specification Traceability Matrix](docs/SPEC_TRACEABILITY.md)
 - [Specification Manifest](docs/SPEC_MANIFEST.md)
 - [Performance Report & ARM Footprint](docs/PERFORMANCE_REPORT.md) & [Static Memory Budget](docs/MEMORY_BUDGET.md)
