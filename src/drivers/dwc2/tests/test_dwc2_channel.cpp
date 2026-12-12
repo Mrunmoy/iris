@@ -97,8 +97,7 @@ TEST(dwc2_channel, enables_only_after_size_and_dma)
     } observed;
     std::array<uint32_t, 0x800U> regs{};
     iris::drivers::dwc2::register_window window{
-        regs, &observed,
-        [](void* context, uint32_t offset, uint32_t) noexcept
+        regs, &observed, [](void* context, uint32_t offset, uint32_t) noexcept
         {
             trace& value = *static_cast<trace*>(context);
             if (value.count < value.offsets.size())
