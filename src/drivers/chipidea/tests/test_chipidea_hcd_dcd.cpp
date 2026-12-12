@@ -36,6 +36,8 @@ public:
     uint32_t last_control{0U};
     bool reset_stuck{false};
     bool flush_stuck{false};
+    uint32_t flush_delay_reads{0U};
+    uint32_t flush_writes{0U};
     bool tripwire_retry{false};
     uint8_t effective_address{0U};
 
@@ -49,6 +51,20 @@ public:
         {
             tripwire_retry = false;
             reg(offset) &= ~regs::USBCMD_SUTW;
+        }
+        if (offset == regs::ENDPTFLUSH && !flush_stuck && reg(offset) != 0U)
+        {
+            if (flush_delay_reads > 0U)
+            {
+                --flush_delay_reads;
+            }
+            if (flush_delay_reads == 0U)
+            {
+                const uint32_t mask = reg(offset);
+                reg(offset) = 0U;
+                reg(regs::ENDPTSTAT) &= ~mask;
+                reg(regs::ENDPTPRIME) &= ~mask;
+            }
         }
         return reg(offset);
     }
@@ -91,9 +107,14 @@ public:
         }
         if (offset == regs::ENDPTFLUSH)
         {
-            reg(offset) = flush_stuck ? value : 0U;
-            if (!flush_stuck)
+            ++flush_writes;
+            if (flush_stuck || flush_delay_reads > 0U)
             {
+                reg(offset) = value;
+            }
+            else
+            {
+                reg(offset) = 0U;
                 reg(regs::ENDPTSTAT) &= ~value;
                 reg(regs::ENDPTPRIME) &= ~value;
             }
@@ -743,6 +764,40 @@ TEST(ChipIdeaHost, PreAttachedDeviceDetectedWithoutUsbstsPci)
     EXPECT_EQ(event.type, pal::hcd_event_type::port_connected);
     EXPECT_EQ(event.port, 1U);
     EXPECT_EQ(hw.reg(regs::PORTSC1) & regs::PORTSC_CSC, 0U);
+}
+
+TEST(ChipIdeaDevice, NonIsoMultZeroAndDelayedFlushSingleWrite)
+{
+    hardware hw;
+    chipidea_dcd driver(hw);
+    ASSERT_EQ(driver.init(), error::ok);
+
+    // UG585 Table 15-4: Bulk & Interrupt dQH Mult (bits 31:30) must be 00; ISO uses 1..3.
+    ASSERT_EQ(driver.open_endpoint(
+                  {usb::endpoint_address{0x81U}, usb::transfer_type::bulk, 512U, 1U}),
+              error::ok);
+    ASSERT_EQ(driver.open_endpoint(
+                  {usb::endpoint_address{0x82U}, usb::transfer_type::interrupt, 64U, 1U}),
+              error::ok);
+    ASSERT_EQ(driver.open_endpoint(
+                  {usb::endpoint_address{0x83U}, usb::transfer_type::isochronous, 1024U, 2U}),
+              error::ok);
+    EXPECT_EQ((hw.device_heads()[3].capabilities >> 30U) & 3U, 0U);
+    EXPECT_EQ((hw.device_heads()[5].capabilities >> 30U) & 3U, 0U);
+    EXPECT_EQ((hw.device_heads()[7].capabilities >> 30U) & 3U, 2U);
+
+    // Real Zynq-7020 silicon takes multiple poll reads for ENDPTFLUSH to clear; driver must
+    // write ENDPTFLUSH once per attempt rather than re-triggering on every poll.
+    std::array<uint8_t, 64U> payload{};
+    ASSERT_EQ(driver.submit_transfer(usb::endpoint_address{0x81U}, payload), error::ok);
+    hw.flush_writes = 0U;
+    hw.flush_delay_reads = 5U;
+    ASSERT_EQ(driver.disconnect(), error::ok);
+    EXPECT_EQ(hw.flush_writes, 1U);
+    EXPECT_EQ(hw.reg(regs::ENDPTSTAT), 0U);
+    pal::dcd_event event{};
+    ASSERT_TRUE(driver.poll_event(event));
+    EXPECT_EQ(event.status, pal::transfer_status::cancelled);
 }
 } // namespace
 } // namespace iris::drivers::chipidea::test
