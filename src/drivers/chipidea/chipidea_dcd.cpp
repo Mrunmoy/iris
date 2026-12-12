@@ -134,9 +134,12 @@ core::error chipidea_dcd::open_endpoint(const pal::dcd_endpoint_config& config) 
         return core::error::already_exists;
     }
     m_heads[index] = {};
+    // UG585 Table 15-4: Non-ISO endpoints must set Mult='00'.
+    const uint32_t mult = config.type == usb::transfer_type::isochronous
+                              ? static_cast<uint32_t>(config.transactions_per_microframe)
+                              : 0U;
     m_heads[index].capabilities =
-        (static_cast<uint32_t>(config.max_packet_size) << 16U) | (1U << 29U) |
-        (static_cast<uint32_t>(config.transactions_per_microframe) << 30U);
+        (static_cast<uint32_t>(config.max_packet_size) << 16U) | (1U << 29U) | (mult << 30U);
     m_bus.cache_clean(&m_heads[index], sizeof(dqh));
     const uint32_t offset = regs::ENDPTCTRL + 4U * config.address.number();
     const uint32_t shift = control_shift(config.address);
@@ -147,12 +150,25 @@ core::error chipidea_dcd::open_endpoint(const pal::dcd_endpoint_config& config) 
 }
 bool chipidea_dcd::flush(uint32_t mask) noexcept
 {
-    // UG585 endpoint flush handshake: retry if a prime crossed the flush.
-    for (uint32_t attempt = 0U; attempt < 10000U; ++attempt)
+    // UG585 §15.5.4 endpoint flush handshake: write ENDPTFLUSH once, wait for hardware to clear
+    // ENDPTFLUSH without re-writing it, and retry only if a concurrent prime left ENDPTSTAT set.
+    for (uint32_t retry = 0U; retry < 16U; ++retry)
     {
         m_bus.write32(regs::ENDPTFLUSH, mask);
-        if ((m_bus.read32(regs::ENDPTFLUSH) & mask) == 0U &&
-            (m_bus.read32(regs::ENDPTSTAT) & mask) == 0U &&
+        bool cleared = false;
+        for (uint32_t poll = 0U; poll < 10000U; ++poll)
+        {
+            if ((m_bus.read32(regs::ENDPTFLUSH) & mask) == 0U)
+            {
+                cleared = true;
+                break;
+            }
+        }
+        if (!cleared)
+        {
+            return false;
+        }
+        if ((m_bus.read32(regs::ENDPTSTAT) & mask) == 0U &&
             (m_bus.read32(regs::ENDPTPRIME) & mask) == 0U)
         {
             m_bus.write32(regs::ENDPTCOMPLETE, mask);
