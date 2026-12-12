@@ -15,24 +15,37 @@
 
 namespace iris::drivers::dwc2
 {
-/// @brief DWC2 DMA peripheral supporting EP0 through EP7 in both directions.
-/// @note All calls, including handle_irq, must be serialized with stack calls. Object storage
-/// must be coherent DMA RAM. Caller buffers are retained until their completion event.
+/// @brief Hardware profile for DWC2 peripheral instances (DMA or Slave/FIFO mode).
+struct dwc2_dcd_config
+{
+    bool dma_enabled{true};                 ///< True for internal DMA, false for Slave/FIFO.
+    uint16_t fifo_words{1024U};             ///< Total FIFO RAM size in 32-bit words.
+    uint16_t rx_fifo_words{512U};           ///< Shared RxFIFO depth in 32-bit words.
+    uint16_t ep0_tx_fifo_words{64U};        ///< EP0 IN TxFIFO depth in 32-bit words.
+    uint8_t endpoint_count{8U};             ///< Bidirectional endpoint count including EP0 (1..8).
+    usb::speed max_speed{usb::speed::high}; ///< Maximum supported bus speed.
+};
+
+/// @brief DWC2 peripheral supporting DMA and Slave/FIFO modes (up to EP0..EP7 bidirectional).
+/// @note All calls, including handle_irq, must be serialized with stack calls. In DMA mode, object
+/// storage must be coherent DMA RAM. Caller buffers are retained until their completion event.
 class dwc2_dcd final : public pal::device_controller
 {
 public:
-    static constexpr uint8_t k_endpoint_count = 8U; ///< Includes EP0.
+    static constexpr uint8_t k_endpoint_count = 8U; ///< Maximum endpoints including EP0.
     // ── construction ─────────────────────────────────────────
-    /// @brief Bind MMIO and maximum speed; board initializes clocks and PHY first.
+    /// @brief Bind MMIO and maximum speed with default DMA configuration.
     explicit dwc2_dcd(dwc2_mmio& io, usb::speed max_speed = usb::speed::high) noexcept;
+    /// @brief Bind MMIO with an explicit hardware profile (DMA or Slave/FIFO).
+    dwc2_dcd(dwc2_mmio& io, const dwc2_dcd_config& cfg) noexcept;
     // ── controller contract ──────────────────────────────────
     /// @brief Reset core and initialize detached with both EP0 directions open.
     [[nodiscard]] core::error init() noexcept override;
     /// @brief Clear soft disconnect after initialization.
     [[nodiscard]] core::error connect() noexcept override;
-    /// @brief Soft disconnect and cancel pending transfers after DMA quiescence.
+    /// @brief Soft disconnect and cancel pending transfers after endpoint quiescence.
     [[nodiscard]] core::error disconnect() noexcept override;
-    /// @brief Report eight endpoint numbers and remote wakeup capability.
+    /// @brief Report configured endpoint count, speed, and remote wakeup capability.
     [[nodiscard]] pal::dcd_capabilities capabilities() const noexcept override;
     /// @brief Defer the 7-bit address until EP0 Status IN completion (USB-2.0 §9.4.6).
     [[nodiscard]] core::error set_address(uint8_t address) noexcept override;
@@ -68,9 +81,12 @@ private:
         uint32_t actual{0U};
         uint32_t length{0U};
         uint32_t programmed{0U};
+        uint32_t fifo_written{0U};
+        uint32_t chunk_received{0U};
         bool open{false};
         bool active{false};
         bool stalled{false};
+        bool rx_overflow{false};
     };
     [[nodiscard]] endpoint* find(usb::endpoint_address address) noexcept;
     [[nodiscard]] bool stop(endpoint& ep) noexcept;
@@ -78,10 +94,15 @@ private:
     void finish(endpoint& ep, pal::transfer_status status) noexcept;
     void program(endpoint& ep) noexcept;
     void prime_setup() noexcept;
+    void flush_rx_fifo() noexcept;
+    void flush_tx_fifo(uint8_t num) noexcept;
+    void write_tx_fifo(endpoint& ep) noexcept;
+    void handle_rxflvl() noexcept;
     void endpoint_irq(endpoint& ep, uint32_t flags) noexcept;
     dwc2_mmio& m_io;
-    usb::speed m_max_speed;
+    dwc2_dcd_config m_config;
     std::array<endpoint, 16U> m_endpoints{};
+    std::array<uint8_t, 8U> m_setup_buf{};
     core::ring_buffer<pal::dcd_event, 64U> m_events{};
     uint8_t m_pending{0U};
     uint8_t m_address{0U};
