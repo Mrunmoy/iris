@@ -32,6 +32,9 @@ jobs:
           ! grep -rn '#include.*\.\.' src/ fuzz/ bench/ usblab/ tests/
           ! grep -rn '(void)' src/ fuzz/ bench/ usblab/ tests/
 
+      - name: Run release gate regression tests
+        run: python3 tools/test_release_gate.py -v
+
       - name: Configure and test (host-debug)
         run: |
           cmake --preset host-debug
