@@ -451,9 +451,16 @@ bool dwc2_dcd::stop(endpoint& ep) noexcept
         const bool need_goutnak = !m_config.dma_enabled && !input && address.number() != 0U;
         if (need_goutnak)
         {
-            m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_sgonak);
-            for (uint32_t wait = 0U; wait < 100U; ++wait)
+            if ((m_io.read32(k_gintsts) & k_gintsts_goutnakeff) == 0U)
             {
+                m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_sgonak);
+            }
+            for (uint32_t wait = 0U; wait < 1000U; ++wait)
+            {
+                if ((m_io.read32(k_gintsts) & k_gintsts_rxflvl) != 0U)
+                {
+                    handle_rxflvl();
+                }
                 if ((m_io.read32(k_gintsts) & k_gintsts_goutnakeff) != 0U)
                 {
                     break;
@@ -465,6 +472,10 @@ bool dwc2_dcd::stop(endpoint& ep) noexcept
         bool disabled = false;
         for (uint32_t count = 0U; count < 10000U; ++count)
         {
+            if (need_goutnak && (m_io.read32(k_gintsts) & k_gintsts_rxflvl) != 0U)
+            {
+                handle_rxflvl();
+            }
             if ((m_io.read32(offset) & k_epctl_epena) == 0U)
             {
                 disabled = true;
@@ -475,6 +486,7 @@ bool dwc2_dcd::stop(endpoint& ep) noexcept
         if (need_goutnak)
         {
             m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_cgonak);
+            m_io.write32(interrupt(address), k_epint_epdisd);
         }
         if (!disabled)
         {
@@ -793,13 +805,18 @@ void dwc2_dcd::handle_irq() noexcept
                 finish(ep, pal::transfer_status::cancelled);
             }
             ep.stalled = false;
-            m_io.write32(control(ep.config.address),
-                         m_io.read32(control(ep.config.address)) &
-                             ~(k_epctl_stall | k_epctl_epena | k_epctl_epdis));
+            const uint32_t ctl_off = control(ep.config.address);
+            uint32_t ctl = m_io.read32(ctl_off) & ~(k_epctl_stall | k_epctl_epena | k_epctl_epdis);
+            if (!m_config.dma_enabled && ep.config.address.dir() == usb::direction::out)
+            {
+                ctl |= k_epctl_snak;
+            }
+            m_io.write32(ctl_off, ctl);
             m_io.write32(interrupt(ep.config.address), 0xFFFFFFFFU);
         }
         if (!m_config.dma_enabled)
         {
+            m_io.write32(k_dctl, m_io.read32(k_dctl) | k_dctl_cgonak);
             flush_tx_fifo(k_grstctl_txfnum_all);
             flush_rx_fifo();
         }
